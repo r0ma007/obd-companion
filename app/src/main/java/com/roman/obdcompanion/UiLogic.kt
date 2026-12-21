@@ -1,0 +1,145 @@
+package com.roman.obdcompanion
+
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.exp
+
+/** Pure UI decisions (v1.5), unit-tested in UiLogicTest. */
+object UiLogic {
+    /**
+     * Number+unit wrapped in bidi isolates (FSI..PDI) so RTL layout
+     * cannot flip the order ("ל׳ 21.6") or scramble units like
+     * ל׳/100ק״מ (screenshot 2026-12-21).
+     */
+    fun numUnit(text: String): String = "\u2068$text\u2069"
+
+    /**
+     * Consumption (v1.6): actual liters of the latest refuel over the
+     * odometer distance since the previous one, sanity 5-25 L/100
+     * and >=50 km segment. The fuel-rate integration fallback was
+     * deleted with its calibration — it missed untracked trips and
+     * produced implausible values (4.6 L/100); consumption simply
+     * appears after the second recorded refuel.
+     */
+    fun consumptionL100(lastRefuelLiters: Double?, kmBetweenRefuels: Double?): Double? {
+        if (lastRefuelLiters == null || lastRefuelLiters <= 0) return null
+        if (kmBetweenRefuels == null || kmBetweenRefuels < 50.0) return null
+        val seg = lastRefuelLiters / kmBetweenRefuels * 100.0
+        return if (seg in 5.0..25.0) seg else null
+    }
+
+    /**
+     * Last-known display value: live wins; otherwise the persisted
+     * value, flagged stale so the UI can dim it and show its age.
+     */
+    data class Known(val liters: Double?, val pct: Double?, val odometerKm: Double?,
+                     val atMs: Long, val stale: Boolean)
+
+    fun lastKnown(liveLiters: Double?, livePct: Double?, liveOdo: Double?, liveAtMs: Long,
+                  savedLiters: Double, savedPct: Double, savedOdo: Double, savedAtMs: Long,
+                  connected: Boolean): Known {
+        if (connected && (liveLiters != null || liveOdo != null))
+            return Known(liveLiters, livePct, liveOdo, liveAtMs, stale = false)
+        // Disconnected (or connected but nothing read yet): saved values.
+        val liters = savedLiters.takeIf { it >= 0 }
+        val pct = savedPct.takeIf { it >= 0 }
+        return Known(liters, pct, savedOdo.takeIf { it > 0 }, savedAtMs,
+            stale = liters != null || savedOdo > 0)
+    }
+
+    /** "עודכן לפני 12 דק׳" / "עודכן אתמול 22:04" / "עודכן 18/12 08:30". */
+    fun updatedText(atMs: Long, nowMs: Long): String {
+        if (atMs <= 0) return ""
+        val diffMin = (nowMs - atMs) / 60_000L
+        val time = SimpleDateFormat("HH:mm", Locale("he")).format(Date(atMs))
+        return when {
+            diffMin < 1 -> "עודכן עכשיו"
+            diffMin < 60 -> "עודכן לפני $diffMin דק׳"
+            diffMin < 24 * 60 && sameDay(atMs, nowMs) -> "עודכן היום $time"
+            diffMin < 48 * 60 -> "עודכן אתמול $time"
+            else -> "עודכן " + SimpleDateFormat("dd/MM HH:mm", Locale("he")).format(Date(atMs))
+        }
+    }
+
+    private fun sameDay(a: Long, b: Long): Boolean {
+        val ca = Calendar.getInstance().apply { timeInMillis = a }
+        val cb = Calendar.getInstance().apply { timeInMillis = b }
+        return ca.get(Calendar.YEAR) == cb.get(Calendar.YEAR) &&
+            ca.get(Calendar.DAY_OF_YEAR) == cb.get(Calendar.DAY_OF_YEAR)
+    }
+
+    /** Map zoom that frames a distance: street level close, city far. */
+    fun zoomForDistanceM(distanceM: Double): Double = when {
+        distanceM < 60 -> 19.0
+        distanceM < 150 -> 18.0
+        distanceM < 400 -> 17.0
+        distanceM < 1000 -> 16.0
+        distanceM < 2500 -> 15.0
+        distanceM < 6000 -> 14.0
+        distanceM < 15000 -> 13.0
+        else -> 12.0
+    }
+
+    /** Bounds (lat/lon deltas) framing two points with padding. */
+    fun boundsPaddingDeg(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
+        val dLat = abs(lat2 - lat1)
+        val dLon = abs(lon2 - lon1) * cos(Math.toRadians((lat1 + lat2) / 2))
+        // At least ~80 m of context so close markers don't fill the map.
+        return maxOf(dLat, dLon, 0.0007) * 0.35
+    }
+
+    /**
+     * Time-based heading smoothing (v1.6.1): alpha derives from the
+     * elapsed time between samples, so the settle time is the same
+     * at any sample rate. The old fixed alpha=0.25 applied once per
+     * second took ~8 s to settle a 90-degree turn ("rotates
+     * slowly", 2026-12-21); with tau=250 ms a 90-degree turn is
+     * within ~2 degrees after one second, and a 1.5-degree dead
+     * band stops jitter while standing still. Shortest way round,
+     * so 350 -> 10 crosses 0, not 180.
+     */
+    fun smoothHeadingTimed(current: Double?, target: Double, dtMs: Long,
+                           tauMs: Double = 250.0): Double {
+        val t = (target % 360 + 360) % 360
+        if (current == null) return t
+        var diff = (t - current) % 360.0
+        if (diff > 180) diff -= 360
+        if (diff < -180) diff += 360
+        if (abs(diff) <= 1.5) return ((current % 360) + 360) % 360
+        val dt = dtMs.coerceIn(0L, 1000L).toDouble()
+        val alpha = 1.0 - exp(-dt / tauMs)
+        return ((current + diff * alpha) % 360 + 360) % 360
+    }
+
+    /** Finite, in-range coordinates only (v1.6.2 parking crash guard). */
+    fun validLatLon(lat: Double, lon: Double): Boolean =
+        lat.isFinite() && lon.isFinite() && lat in -85.0..85.0 && lon in -180.0..180.0
+
+    /** Smallest absolute angle between two headings, 0..180. */
+    fun headingDeltaDeg(a: Double, b: Double): Double {
+        var d = kotlin.math.abs((b - a) % 360.0)
+        if (d > 180.0) d = 360.0 - d
+        return d
+    }
+
+    /** Heading-up rotation only when moving or heading is trustworthy. */
+    fun mapRotationDeg(headingDeg: Double?, speedMps: Float, headingUp: Boolean): Float {
+        if (!headingUp || headingDeg == null) return 0f
+        return (-headingDeg).toFloat()
+    }
+
+    /** One priority banner only: codes > low fuel > paid parking > auto-start failure. */
+    enum class Banner { CODES, LOW_FUEL, PAID_PARKING, AUTOSTART_FAIL, NONE }
+    fun banner(totalCodes: Int, milOn: Boolean, fuelPct: Double?,
+               paidParkingActive: Boolean, autoStartFailed: Boolean): Banner = when {
+        totalCodes > 0 || milOn -> Banner.CODES
+        fuelPct != null && fuelPct in 0.0..15.0 -> Banner.LOW_FUEL
+        paidParkingActive -> Banner.PAID_PARKING
+        autoStartFailed -> Banner.AUTOSTART_FAIL
+        else -> Banner.NONE
+    }
+}

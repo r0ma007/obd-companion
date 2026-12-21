@@ -1,0 +1,873 @@
+package com.roman.obdcompanion
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.os.Build
+import android.os.IBinder
+import androidx.core.app.NotificationCompat
+import kotlin.math.abs
+
+class ObdService : Service() {
+    companion object {
+        const val ACTION_START = "com.roman.obdcompanion.SERVICE_START"
+        const val ACTION_STOP = "com.roman.obdcompanion.SERVICE_STOP"
+        const val EXTRA_DEMO = "demo"
+        const val RECONNECT_RETRY_MS = 20_000L
+        /** No ECU answer for this long while "connected" = stale link, reconnect. */
+        const val STALE_RESPONSE_MS = 90_000L
+        @Volatile var instance: ObdService? = null
+        @Volatile var requestDtcRefresh = false
+        /** PID Explorer borrows the connection: while true, dashboard polling pauses. */
+        @Volatile var explorerHold = false
+        @Volatile var activeElm: Elm? = null
+        @Volatile var requestClearCodes = false
+
+        /** Returns false when Android blocked the foreground-service start. */
+        fun start(ctx: Context, demo: Boolean = false): Boolean {
+            LiveState.userStoppedTracking = false
+            val i = Intent(ctx, ObdService::class.java).setAction(ACTION_START).putExtra(EXTRA_DEMO, demo)
+            return try { ctx.startForegroundService(i); true } catch (e: Exception) {
+                LiveState.addLog("startForegroundService failed: ${e.javaClass.simpleName}")
+                false
+            }
+        }
+        /**
+         * [manual] = the user pressed stop (UI/notification): opening
+         * the app again in this process must not restart tracking.
+         */
+        fun stop(ctx: Context, manual: Boolean = false) {
+            if (manual) LiveState.userStoppedTracking = true
+            val i = Intent(ctx, ObdService::class.java).setAction(ACTION_STOP)
+                .putExtra(EXTRA_STOP_REASON, if (manual) "user" else "external")
+            try { ctx.startService(i) }
+            catch (e: Exception) { instance?.shutdown(if (manual) "user" else "external") }
+        }
+        const val EXTRA_STOP_REASON = "stop_reason"
+    }
+
+    private lateinit var profile: Profile
+    private lateinit var store: Store
+    @Volatile private var running = false
+    @Volatile private var demoMode = false
+    private var worker: Thread? = null
+    private var transport: Transport? = null
+    private var sessionStartMs = 0L
+    private var lastTickMs = 0L
+    private var lastSpeedKmh: Double? = null
+    private var lastOdoKm: Double? = null
+    private var firstFuelThisSession = true
+    private val fuelSmoother = FuelSmoother()
+    @Volatile private var lastGoodResponseMs = 0L
+    @Volatile private var stopReason = "destroy"
+    // Generation counter (review 1.3.2): shutdown only flagged
+    // running=false, so stop+start (demo<->tracking) could leave the old
+    // worker alive next to the new one — two pollers on one adapter.
+    // Every worker captures its generation and exits when it changes.
+    private val lifecycleLock = Object()
+    @Volatile private var generation = 0
+    private fun isCurrent(gen: Int) = running && gen == generation
+    @Volatile private var fuelReadThisSession = false
+    @Volatile private var wasConnectedThisSession = false
+    // Parking capture state per connection (v1.6.3): a drive that ends
+    // with the car sleeping must still produce a parking record.
+    @Volatile private var droveThisConnection = false
+    @Volatile private var parkingCapturedThisConnection = false
+    @Volatile private var pendingParkingSinceMs = 0L
+    @Volatile private var lastClusterFuelAtMs = 0L
+    @Volatile private var lastOdoAtMs = 0L
+    @Volatile private var lastSpeedAtMs = 0L
+    @Volatile private var lastFuelRateAtMs = 0L
+    @Volatile private var lastMafAtMs = 0L
+    private var lastHaCheckMs = 0L
+    private var haSentThisConnection = false
+    // Summary log (v1.6.4): one line a minute + connect-failure and
+    // cluster-validity transitions, instead of every poll cycle.
+    private var lastSummaryMs = 0L
+    private var summarySpeedMin: Double? = null
+    private var summarySpeedMax: Double? = null
+    private var lastConnectFailKind = ""
+    private var clusterFuelValid: Boolean? = null
+    private var lastNotificationText = ""
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
+        AppLog.init(this); CrashLog.install(this)
+        profile = Profile(this); store = Store(this)
+        createChannel()
+        // Retry a queued Home Assistant payload when the network returns.
+        try {
+            val cm = getSystemService(ConnectivityManager::class.java)
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) { HaSender.flushPending(this@ObdService, force = true) }
+            }
+            cm.registerDefaultNetworkCallback(cb)
+            networkCallback = cb
+        } catch (_: Exception) {}
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                val reason = intent.getStringExtra(EXTRA_STOP_REASON) ?: "external"
+                if (reason == "user") LiveState.userStoppedTracking = true
+                shutdown(reason)
+                return START_NOT_STICKY
+            }
+            else -> {
+                // startForeground on EVERY start command: a second
+                // startForegroundService while already running still
+                // owes Android a startForeground call in time.
+                val fgOk = startForegroundCompat(buildNotification("מתחיל מעקב…"))
+                synchronized(lifecycleLock) {
+                    if (!running) {
+                        if (!fgOk) {
+                            LiveState.addLog("startForeground failed — not starting tracking")
+                            LiveState.status = "ההפעלה נחסמה על ידי המערכת"
+                            stopSelf()
+                            return START_NOT_STICKY
+                        }
+                        demoMode = intent?.getBooleanExtra(EXTRA_DEMO, false) ?: false
+                        running = true
+                        val gen = ++generation
+                        stopReason = "destroy"
+                        LiveState.serviceRunning = true
+                        LiveState.demo = demoMode
+                        sessionStartMs = System.currentTimeMillis()
+                        // No stale values from a previous session/demo:
+                        // they froze the UI and could be sent to HA as
+                        // if current.
+                        LiveState.sessionKm = 0.0; LiveState.sessionFuelL = 0.0
+                        LiveState.fuelLiters = null; LiveState.fuelPct = null
+                        LiveState.fuelLitersRaw = null; LiveState.speedKmh = null
+                        LiveState.rpm = null; LiveState.coolantC = null
+                        LiveState.fuelRateLh = null; LiveState.mafGs = null
+                        LiveState.voltage = null; LiveState.odometerKm = null
+                        LiveState.odometerSource = ""; LiveState.milOn = null
+                        LiveState.storedDtcs = emptyList(); LiveState.pendingDtcs = emptyList()
+                        LiveState.permanentDtcs = emptyList(); LiveState.supportedPids = emptySet()
+                        LiveState.customValues = emptyMap(); LiveState.lastUpdateMs = 0L
+                        LiveState.connected = false; LiveState.autoStopAtMs = 0L
+                        firstFuelThisSession = true
+                        fuelReadThisSession = false
+                        wasConnectedThisSession = false
+                        droveThisConnection = false; parkingCapturedThisConnection = false
+                        pendingParkingSinceMs = 0L; HaSender.carConnected = false
+                        lastOdoKm = null; lastSpeedKmh = null
+                        lastClusterFuelAtMs = 0L; lastHaCheckMs = 0L; haSentThisConnection = false
+                        requestClearCodes = false; requestDtcRefresh = false
+                        fuelSmoother.reset()
+                        RefuelManager.resetSession()
+                        if (!demoMode) RefuelManager.migrateLegacyPending(this)
+                        // Flush a queued final payload as-is: updated_at
+                        // inside it is the original reading time (v1.6.3).
+                        if (!demoMode) HaSender.flushPending(this)
+                        // First cycle after connect logs raw TX/RX.
+                        LogSummary.txRxGate.reset()
+                        lastConnectFailKind = ""; clusterFuelValid = null
+                        LiveState.addLog("Tracking started (demo=$demoMode)")
+                        worker = Thread { workerMain(gen) }.apply { isDaemon = true; start() }
+                    }
+                }
+            }
+        }
+        return START_STICKY
+    }
+
+    private fun startForegroundCompat(n: Notification): Boolean {
+        // connectedDevice always; location only when the user granted
+        // it (Android 14+ throws otherwise) — needed so the parking
+        // location search can run after disconnect (v1.4).
+        if (Build.VERSION.SDK_INT >= 34) {
+            var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+            if (ParkingManager.hasLocationPermission(this))
+                type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+            try { startForeground(1, n, type); return true } catch (_: Exception) {}
+            try {
+                startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+                return true
+            } catch (_: Exception) {}
+        }
+        return try { startForeground(1, n); true }
+        catch (e: Exception) {
+            LiveState.addLog("startForeground failed: ${e.javaClass.simpleName}")
+            false
+        }
+    }
+
+    /**
+     * Worker entry: a dying worker must never leave a zombie service
+     * (notification up, values frozen, serviceRunning=true) — that is
+     * one way tracking "froze" mid-drive. Log, record, shut down clean.
+     */
+    private fun workerMain(gen: Int) {
+        try {
+            runLoop(gen)
+        } catch (e: Throwable) {
+            LiveState.addLog("worker died: ${e.javaClass.simpleName}: ${e.message}")
+            try { Profile(this).recordCrash("worker: ${e.javaClass.simpleName}: ${e.message}") } catch (_: Exception) {}
+            if (isCurrent(gen)) shutdown("error")
+        }
+    }
+
+    fun shutdown(reason: String = stopReason) {
+        synchronized(lifecycleLock) {
+            if (!running && instance == null) return
+            generation++ // any worker from this session exits its loops
+            stopReason = reason
+            try { profile.recordStop(reason) } catch (_: Exception) {}
+            LiveState.addLog("Tracking stopped ($reason)")
+            // Final Home Assistant update — only a level actually read
+            // this session, never a stale/demo value. Percent derives
+            // from the liters sent.
+            if (!demoMode && fuelReadThisSession) {
+                val liters = LiveState.fuelLiters
+                HaSender.maybeSend(this, liters,
+                    liters?.let { it / profile.tankLiters * 100.0 },
+                    LiveState.odometerKm, reason = HaLogic.Reason.FINAL,
+                    readingAtMs = LiveState.fuelAtMs)
+                // Fresh parked baseline for between-session refuel
+                // detection (raw, unsmoothed).
+                LiveState.fuelLitersRaw?.let {
+                    profile.lastFuelPct = (it / profile.tankLiters * 100.0).coerceIn(0.0, 100.0)
+                }
+            }
+            // Manual/external stop at standstill = parking starts now
+            // (v1.4). Disconnect already captured? Dedupe merges it.
+            if (!demoMode && !parkingCapturedThisConnection &&
+                ((wasConnectedThisSession && LiveState.connected &&
+                    (reason == "user" || reason == "external") &&
+                    (LiveState.speedKmh ?: 0.0) <= 10.0) ||
+                 // Auto-stop after a drive whose disconnect was at speed
+                 // or with a stale speed: parking starts at disconnect.
+                 (pendingParkingSinceMs > 0 || droveThisConnection))) {
+                ParkingManager.capture(this, "auto",
+                    if (pendingParkingSinceMs > 0) pendingParkingSinceMs
+                    else System.currentTimeMillis())
+                parkingCapturedThisConnection = true
+                droveThisConnection = false
+                pendingParkingSinceMs = 0L
+                wasConnectedThisSession = false
+            }
+            HaSender.carConnected = false
+            running = false
+            requestClearCodes = false; requestDtcRefresh = false
+            explorerHold = false
+            LiveState.serviceRunning = false; LiveState.connected = false; LiveState.autoStopAtMs = 0
+            clearLiveOnlyValues()
+            LiveState.status = "המעקב הופסק"
+            try { transport?.close() } catch (_: Exception) {}
+            transport = null
+            if (sessionStartMs > 0) {
+                if (!demoMode) store.addSession(sessionStartMs, System.currentTimeMillis(),
+                    LiveState.sessionKm, LiveState.sessionFuelL)
+                sessionStartMs = 0
+            }
+            try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
+            instance = null
+            stopSelf()
+        }
+    }
+
+    override fun onDestroy() {
+        try {
+            networkCallback?.let { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) }
+        } catch (_: Exception) {}
+        if (running) shutdown(); super.onDestroy()
+    }
+
+    // ---------------- main loop ----------------
+    private fun runLoop(gen: Int) {
+        if (demoMode) { demoLoop(gen); return }
+        var backoffMs = 2000L
+        while (isCurrent(gen)) {
+            val mac = profile.adapterMac
+            if (mac.isEmpty()) {
+                setStatus("לא נבחר מתאם — פתח את האפליקציה ובחר מתאם")
+                logConnectFail("no adapter chosen")
+                if (!waitOrAutoStop(gen)) break
+                continue
+            }
+            setStatus("מתחבר ל${profile.adapterName.ifEmpty { mac }}…")
+            val t: Transport = if (profile.adapterTransport == "ble") BleTransport(this) else ClassicTransport(this)
+            if (isCurrent(gen)) transport = t
+            val elm = Elm(t)
+            elm.onDisconnect = { LiveState.connected = false }
+            val ok = try { t.connect(mac, elm) } catch (e: Exception) { false }
+            if (!ok) {
+                setStatus("המתאם לא זמין — מנסה שוב")
+                logConnectFail("adapter not reachable")
+                try { t.close() } catch (_: Exception) {}
+                if (!waitOrAutoStop(gen)) break
+                Thread.sleep(backoffMs); backoffMs = minOf(backoffMs * 2, 30000)
+                continue
+            }
+            backoffMs = 2000
+            if (!elm.init()) {
+                setStatus("המתאם מחובר אבל הרכב לא עונה — בדוק סוויץ׳")
+                logConnectFail("adapter connected, car not answering")
+                try { t.close() } catch (_: Exception) {}
+                if (!waitOrAutoStop(gen)) break
+                Thread.sleep(5000); continue
+            }
+            lastConnectFailKind = ""
+            LiveState.addLog("Connected to adapter (${profile.adapterTransport})")
+            LiveState.connected = true
+            wasConnectedThisSession = true
+            // droveThisConnection is session-level: a reconnect at
+            // parking speed must not erase the drive that just happened.
+            pendingParkingSinceMs = 0L // reconnected: not parked after all
+            if (!demoMode) RefuelManager.resetSession() // refuel during disconnect counts
+            HaSender.carConnected = true
+            if (!demoMode) HaSender.flushPending(this) // queued value, original updated_at
+            LiveState.autoStopAtMs = 0
+            LiveState.adapterLabel = profile.adapterName.ifEmpty { mac }
+            setStatus("מחובר לרכב")
+            val supported = elm.discoverPids()
+            LiveState.supportedPids = supported
+            LiveState.addLog("Supported PIDs: " + supported.sorted().joinToString(" ") { "%02X".format(it) })
+            refreshDtcs(elm)
+            pollLoop(elm, supported, gen)
+            if (!isCurrent(gen)) { try { t.close() } catch (_: Exception) {}; break }
+            LiveState.addLog("Disconnected from adapter" +
+                (elm.disconnectedReason?.let { " ($it)" } ?: ""))
+            // Next connect logs its first cycle raw again.
+            LogSummary.txRxGate.reset()
+            clusterFuelValid = null
+            // Adapter disconnected: final HA level (only if read this
+            // session; shutdown's final send dedups against this one).
+            if (fuelReadThisSession) {
+                val liters = LiveState.fuelLiters
+                HaSender.maybeSend(this, liters,
+                    liters?.let { it / profile.tankLiters * 100.0 },
+                    LiveState.odometerKm, reason = HaLogic.Reason.FINAL,
+                    readingAtMs = LiveState.fuelAtMs)
+            }
+            haSentThisConnection = false
+            val speedAtDisconnect = LiveState.speedKmh
+            LiveState.connected = false
+            HaSender.carConnected = false
+            clearLiveOnlyValues()
+            // Parking after a drive (v1.6.3): capture on disconnect
+            // even when the speed reading is stale (car slept at home,
+            // watchdog ended polling) or the socket died silently.
+            // Only a fresh speed above standstill defers to auto-stop.
+            if (!demoMode && !parkingCapturedThisConnection) {
+                val freshSpeed = System.currentTimeMillis() - lastSpeedAtMs < 60_000L
+                when (ParkingLogic.captureDecision(droveThisConnection, freshSpeed, speedAtDisconnect)) {
+                    ParkingLogic.CaptureDecision.CAPTURE -> {
+                        ParkingManager.capture(this, "auto", System.currentTimeMillis())
+                        parkingCapturedThisConnection = true
+                        droveThisConnection = false
+                        wasConnectedThisSession = false
+                    }
+                    ParkingLogic.CaptureDecision.PENDING -> {
+                        pendingParkingSinceMs = System.currentTimeMillis()
+                        LiveState.addLog("Parking capture deferred: last speed above standstill, pending until reconnect/auto-stop")
+                        AppLog.log("Parking capture deferred: last speed ${speedAtDisconnect} km/h fresh=$freshSpeed")
+                    }
+                    ParkingLogic.CaptureDecision.NONE -> {
+                        LiveState.addLog("Parking capture skipped: no drive this connection")
+                        AppLog.log("Parking capture skipped: no drive this connection")
+                    }
+                }
+            }
+            try { t.close() } catch (_: Exception) {}
+            if (!isCurrent(gen)) break
+            setStatus("החיבור נותק — מנסה להתחבר שוב")
+            if (!waitOrAutoStop(gen)) break
+        }
+        if (isCurrent(gen)) shutdown("auto_stop")
+    }
+
+    /**
+     * While disconnected: retry the connection every
+     * [RECONNECT_RETRY_MS], but give up (return false) once the
+     * auto-stop deadline from the first disconnect passes. Before
+     * v1.3.2 this waited out the whole auto-stop period without a
+     * single reconnect attempt, so one mid-drive disconnect froze
+     * tracking until the service expired.
+     */
+    private fun waitOrAutoStop(gen: Int): Boolean {
+        val mins = profile.autoStopMinutes
+        if (mins > 0 && LiveState.autoStopAtMs == 0L) {
+            LiveState.autoStopAtMs = System.currentTimeMillis() + mins * 60_000L
+            updateNotification()
+        }
+        val retryAt = System.currentTimeMillis() + RECONNECT_RETRY_MS
+        while (isCurrent(gen)) {
+            val now = System.currentTimeMillis()
+            if (mins > 0 && now >= LiveState.autoStopAtMs) {
+                LiveState.addLog("Auto-stop after ${mins}min disconnect")
+                return false
+            }
+            if (now >= retryAt) return true // retry connection
+            // if user picked an adapter meanwhile, retry connection sooner
+            if (profile.adapterMac.isNotEmpty() && LiveState.status.contains("לא נבחר")) return true
+            Thread.sleep(1000)
+            updateNotification()
+        }
+        return false
+    }
+
+    /** Speed/rpm/engine values mean nothing when disconnected (v1.5.1):
+     *  a stale 99°C must not show as live with the engine off. */
+    private fun clearLiveOnlyValues() {
+        LiveState.speedKmh = null; LiveState.rpm = null
+        LiveState.coolantC = null; LiveState.coolantAtMs = 0L
+        LiveState.voltage = null; LiveState.voltageAtMs = 0L
+        LiveState.fuelRateLh = null; LiveState.mafGs = null
+    }
+
+    private fun markGood() { lastGoodResponseMs = System.currentTimeMillis() }
+
+    /** Connect failures repeat every retry; log only kind changes. */
+    private fun logConnectFail(kind: String) {
+        if (kind == lastConnectFailKind) return
+        lastConnectFailKind = kind
+        LiveState.addLog("Connect failed: $kind")
+    }
+
+    /**
+     * Summary log line, at most once a minute while tracking
+     * (v1.6.4). Speed range accumulates between lines; the rest is
+     * the current value. Missing values are omitted.
+     */
+    private fun maybeLogSummary() {
+        val speed = LiveState.speedKmh
+        if (speed != null) {
+            summarySpeedMin = minOf(summarySpeedMin ?: speed, speed)
+            summarySpeedMax = maxOf(summarySpeedMax ?: speed, speed)
+        }
+        val now = System.currentTimeMillis()
+        if (lastSummaryMs == 0L) { lastSummaryMs = now; return }
+        if (now - lastSummaryMs < 60_000L) return
+        lastSummaryMs = now
+        LogSummary.formatSummary(
+            summarySpeedMin, summarySpeedMax,
+            LiveState.fuelLiters, LiveState.fuelPct,
+            LiveState.odometerKm, LiveState.voltage, LiveState.coolantC
+        )?.let { LiveState.addLog(it) }
+        summarySpeedMin = speed; summarySpeedMax = speed
+    }
+
+    private fun pollLoop(elm: Elm, supported: Set<Int>, gen: Int) {
+        activeElm = elm
+        var cycle = 0
+        lastTickMs = System.currentTimeMillis()
+        lastGoodResponseMs = System.currentTimeMillis()
+        lastSummaryMs = 0L; summarySpeedMin = null; summarySpeedMax = null
+        while (isCurrent(gen) && elm.disconnectedReason == null) {
+            if (explorerHold) { // PID Explorer owns the adapter right now
+                lastTickMs = System.currentTimeMillis()
+                lastGoodResponseMs = System.currentTimeMillis() // freeze watchdog during hold
+                Thread.sleep(300)
+                continue
+            }
+            cycle++
+            try {
+                if (requestClearCodes) {
+                    requestClearCodes = false
+                    elm.cmd("04", 8000)
+                    LiveState.addLog("DTC cleared by user")
+                    Thread.sleep(500); refreshDtcs(elm)
+                    setStatus("הקודים נמחקו")
+                }
+                if (requestDtcRefresh) { requestDtcRefresh = false; refreshDtcs(elm) }
+
+                if (0x0D in supported || supported.isEmpty()) elm.pid(0x0D)?.let {
+                    if (it.isNotEmpty()) { LiveState.speedKmh = it[0].toDouble(); lastSpeedAtMs = System.currentTimeMillis(); if (it[0] > 10) droveThisConnection = true; markGood() }
+                }
+                if (0x0C in supported) elm.pid(0x0C)?.let {
+                    if (it.size >= 2) { LiveState.rpm = (it[0] * 256 + it[1]) / 4.0; markGood() }
+                }
+                if (0x5E in supported) elm.pid(0x5E)?.let { if (it.size >= 2) { LiveState.fuelRateLh = (it[0] * 256 + it[1]) / 20.0; lastFuelRateAtMs = System.currentTimeMillis(); markGood() } }
+                if (0x10 in supported) elm.pid(0x10)?.let { if (it.size >= 2) { LiveState.mafGs = (it[0] * 256 + it[1]) / 100.0; lastMafAtMs = System.currentTimeMillis(); markGood() } }
+
+                // Charging voltage every cycle (v1.5.1): it was read
+                // only every 5 cycles and its card text got truncated,
+                // so Roman never saw it. Timestamped for freshness.
+                if (0x42 in supported) elm.pid(0x42)?.let {
+                    if (it.size >= 2) {
+                        val v = (it[0] * 256 + it[1]) / 1000.0
+                        if (v in 5.0..20.0) {
+                            LiveState.voltage = v
+                            LiveState.voltageAtMs = System.currentTimeMillis(); markGood()
+                        }
+                    }
+                } else if (cycle % 5 == 1) parseVoltage(elm.cmd("ATRV"))?.let {
+                    if (it in 5.0..20.0) {
+                        LiveState.voltage = it
+                        LiveState.voltageAtMs = System.currentTimeMillis()
+                    }
+                }
+                if (cycle % 5 == 1) {
+                    if (0x2F in supported) elm.pid(0x2F)?.let { if (it.isNotEmpty()) onFuelPct(it[0] * 100.0 / 255.0) }
+                    if (0x05 in supported) elm.pid(0x05)?.let { if (it.isNotEmpty()) { LiveState.coolantC = it[0] - 40.0; LiveState.coolantAtMs = System.currentTimeMillis(); markGood() } }
+                    else if (0x67 in supported) elm.pid(0x67)?.let { Elm.parseCoolant67(it)?.let { t -> LiveState.coolantC = t; LiveState.coolantAtMs = System.currentTimeMillis(); markGood() } }
+                    if (0x31 in supported) elm.pid(0x31)?.let { if (it.size >= 2) { LiveState.distSinceClearKm = (it[0] * 256 + it[1]).toDouble(); markGood() } }
+                    if (0x01 in supported) elm.pid(0x01)?.let { if (it.isNotEmpty()) { LiveState.milOn = (it[0] and 0x80) != 0; markGood() } }
+                }
+                if (cycle % 15 == 1) {
+                    var gotOdo = false
+                    if (0xA6 in supported) elm.pid(0xA6)?.let {
+                        if (it.size >= 4) {
+                            val km = ((it[0].toLong() shl 24) or (it[1].toLong() shl 16) or (it[2].toLong() shl 8) or it[3].toLong()) / 10.0
+                            if (km in 0.0..2_000_000.0) { onOdometer(km, "OBD תקני"); gotOdo = true }
+                        }
+                    }
+                    if (profile.hyundaiCluster) tryHyundaiCluster(elm, needOdo = !gotOdo)
+                }
+                integrate()
+                // Driving again closes the active parking (v1.4).
+                if (cycle % 10 == 5 && (LiveState.speedKmh ?: 0.0) > 10.0 &&
+                    ParkingStore(this).active() != null) {
+                    ParkingManager.endActive(this)
+                    LiveState.addLog("Parking ended (driving)")
+                }
+                haMaybeSend()
+                maybeLogSummary()
+                if (cycle % 40 == 20) HaSender.flushPending(this)
+                LiveState.lastUpdateMs = System.currentTimeMillis()
+                if (cycle % 5 == 0) updateNotification()
+            } catch (e: Exception) {
+                LiveState.addLog("poll error: ${e.message}")
+            }
+            if (cycle % 10 == 3) try { pollCustomSensors(elm) } catch (e: Exception) {
+                LiveState.addLog("custom sensor poll failed: ${e.javaClass.simpleName}")
+            }
+            // Watchdog: socket open but the ECU stopped answering
+            // (adapter wedged / car slept). Drop and reconnect instead
+            // of showing frozen values forever.
+            if (!explorerHold && System.currentTimeMillis() - lastGoodResponseMs > STALE_RESPONSE_MS) {
+                LiveState.addLog("Watchdog: no ECU response for ${STALE_RESPONSE_MS / 1000}s — reconnecting")
+                break
+            }
+            Thread.sleep(700)
+        }
+        if (activeElm === elm) activeElm = null
+    }
+
+    /**
+     * Home Assistant, simple policy (v1.5.1): first send after connect,
+     * then at most every 5 minutes and only when fuel/odometer changed
+     * (HaLogic.decideSend); final send on disconnect/stop. Checked at
+     * most every 30 s here so the store is not read every poll cycle.
+     */
+    private fun haMaybeSend() {
+        val liters = LiveState.fuelLiters ?: return
+        val nowMs = System.currentTimeMillis()
+        if (haSentThisConnection && nowMs - lastHaCheckMs < 30_000L) return
+        lastHaCheckMs = nowMs
+        HaSender.maybeSend(this, liters, liters / profile.tankLiters * 100.0,
+            LiveState.odometerKm, reason = HaLogic.Reason.PERIODIC,
+            readingAtMs = LiveState.fuelAtMs)
+        // Even if decideSend skipped an identical value, HA already
+        // holds it — the first-send-on-connect is satisfied.
+        haSentThisConnection = true
+    }
+
+    private fun pollCustomSensors(elm: Elm) {
+        val sensors = try { store.customSensors() } catch (_: Exception) { return }
+        if (sensors.isEmpty()) return
+        val values = LiveState.customValues.toMutableMap()
+        for (sensor in sensors) {
+            if (explorerHold) break
+            // Re-validate stored sensors every poll: a header/command
+            // saved before validation existed (or pasted with a newline)
+            // must never reach the adapter unchecked.
+            val headerErr = PidSafety.checkHeader(sensor.header)
+            val cmdErr = PidSafety.check(sensor.command)
+            if (headerErr != null || cmdErr != null) {
+                values[sensor.id.toString()] = "חיישן לא תקין — נחסם"
+                continue
+            }
+            try {
+                val header = sensor.header.uppercase().ifEmpty { "7DF" }
+                if (header != "7DF") {
+                    elm.cmd("ATSH$header")
+                    val respId = header.toIntOrNull(16)?.plus(8)
+                    if (respId != null) elm.cmd("ATCRA%03X".format(respId))
+                }
+                val resp = elm.cmd(sensor.command.uppercase(), 3000)
+                if (header != "7DF") { elm.cmd("ATAR"); elm.cmd("ATSH7DF") }
+                val payload = PidUtil.payload(sensor.command, resp)
+                values[sensor.id.toString()] = if (payload == null) "אין תשובה"
+                else {
+                    val v = Formula.eval(sensor.formula, payload)
+                    if (v != null) "%.2f %s".format(java.util.Locale.US, v, sensor.unit).trim()
+                    else PidUtil.hex(payload)
+                }
+            } catch (_: Exception) {
+                try { elm.cmd("ATAR"); elm.cmd("ATSH7DF") } catch (_: Exception) {}
+            }
+        }
+        LiveState.customValues = values
+    }
+
+    private fun tryHyundaiCluster(elm: Elm, needOdo: Boolean) {
+        try {
+            elm.cmd("ATSH7C6"); elm.cmd("ATCRA7CE")
+            val resp = elm.cmd("22B002", 6000)
+            val data = Elm.parseCluster(resp)
+            // ATAR clears the receive filter; bare ATCRA is rejected by
+            // ELM327 ("?") and left standard PIDs blocked (v1.1 bug).
+            elm.cmd("ATAR"); elm.cmd("ATSH7DF")
+            if (data == null) return
+            val values = Elm.clusterValues(data, profile.tankLiters)
+            // Cluster fuel validity transitions only (v1.6.4): the
+            // fuel byte reads 0xFF with the car off; logging every
+            // such read flooded the old log.
+            val fuelValid = values.fuelLiters != null
+            if (clusterFuelValid != fuelValid) {
+                if (clusterFuelValid != null || !fuelValid) {
+                    LiveState.addLog(if (fuelValid)
+                        "Cluster fuel valid again: ${"%.1f".format(values.fuelLiters)}L"
+                    else "Cluster fuel invalid (car off?) — odometer may still update")
+                }
+                clusterFuelValid = fuelValid
+            }
+            // Odometer first, so a refuel record created by the fuel
+            // check below uses the fresh value, not a stale one.
+            if (needOdo) values.odometerKm?.let { onOdometer(it, "לוח שעונים יונדאי/קיה") }
+            values.fuelLiters?.let { fuelL ->
+                markGood(); lastClusterFuelAtMs = System.currentTimeMillis()
+                // Percent follows the liters on every cluster read
+                // (v1.2 froze it at the first read). The existing
+                // refuel check/baseline runs only on the first fuel
+                // reading of the session; later reads leave the
+                // baseline alone (cluster noise ~±2 L while driving).
+                // If PID 012F already consumed the first-read flag on
+                // other cars, this is a display-only update. Display
+                // liters/percent are smoothed (v1.3.2); the raw value
+                // is kept for the baseline and diagnostics.
+                val update = Elm.clusterFuelUpdate(fuelL, profile.tankLiters, firstFuelThisSession)
+                onFuelReading(fuelL, update.pct, updateBaseline = update.runRefuelCheck)
+            }
+        } catch (e: Exception) {
+            try { elm.cmd("ATAR"); elm.cmd("ATSH7DF") } catch (_: Exception) {}
+        }
+    }
+
+    private fun refreshDtcs(elm: Elm) {
+        try {
+            // null = not read (NO DATA/timeout): keep the previous
+            // list instead of showing "no codes" on a comm failure.
+            elm.dtcs(0x03)?.let { LiveState.storedDtcs = it }
+            elm.dtcs(0x07)?.let { LiveState.pendingDtcs = it }
+            elm.dtcs(0x0A)?.let { LiveState.permanentDtcs = it }
+            LiveState.addLog("DTC stored=${LiveState.storedDtcs} pending=${LiveState.pendingDtcs} perm=${LiveState.permanentDtcs}")
+        } catch (e: Exception) { LiveState.addLog("dtc error ${e.message}") }
+    }
+
+    private fun parseVoltage(resp: String): Double? =
+        Regex("""(\d+\.\d+)\s*V""").find(resp)?.groupValues?.get(1)?.toDoubleOrNull()
+
+    // ---------------- tracking math ----------------
+    private fun onFuelPct(pct: Double) {
+        // One fuel source at a time: when the Hyundai cluster is
+        // answering, standard PID 012F must not fight it in the smoother.
+        if (System.currentTimeMillis() - lastClusterFuelAtMs < 60_000L) return
+        onFuelReading(pct / 100.0 * profile.tankLiters, pct,
+            updateBaseline = firstFuelThisSession)
+    }
+
+    /**
+     * One raw fuel reading. Display liters/percent come from the
+     * smoother (median + state-dependent EMA, see FuelSmoother) so
+     * they move together without jumping in drive; the raw value is
+     * kept in LiveState.fuelLitersRaw. The between-session refuel
+     * check and the stored baseline always use the RAW percent, and
+     * only when [updateBaseline] — cluster reads after the first one
+     * must not move the baseline (noise ~±2 L while driving).
+     */
+    private fun onFuelReading(rawLiters: Double, rawPct: Double, updateBaseline: Boolean) {
+        fuelReadThisSession = true
+        LiveState.fuelLitersRaw = rawLiters
+        val smoothed = fuelSmoother.onReading(rawLiters, LiveState.speedKmh)
+        LiveState.fuelLiters = smoothed
+        LiveState.fuelAtMs = System.currentTimeMillis()
+        LiveState.fuelPct = smoothed / profile.tankLiters * 100.0
+        if (!demoMode) {
+            profile.lastFuelLiters = smoothed
+            profile.lastKnownAtMs = System.currentTimeMillis()
+        }
+        if (!demoMode) {
+            // Smart refuel detection (v1.5) replaces the old basic
+            // 8% first-read check: stable parked step, anytime.
+            RefuelManager.onFuelReading(this, rawLiters, LiveState.speedKmh,
+                LiveState.odometerKm)
+            if (updateBaseline) {
+                firstFuelThisSession = false
+                profile.lastFuelPct = rawPct
+            }
+        }
+    }
+
+    private fun onOdometer(km: Double, source: String) {
+        LiveState.odometerKm = km; LiveState.odometerSource = source
+        if (demoMode) { lastOdoKm = km; return } // demo never writes real counters/profile
+        val prev = lastOdoKm ?: profile.lastOdometerKm.takeIf { it > 0 }
+        if (prev != null) {
+            val delta = km - prev
+            if (delta in 0.0..50.0 && delta > 0) addDistance(delta)
+        }
+        lastOdoKm = km; lastOdoAtMs = System.currentTimeMillis(); profile.lastOdometerKm = km
+        profile.lastKnownAtMs = System.currentTimeMillis()
+    }
+
+    private fun addDistance(km: Double) {
+        if (demoMode) { LiveState.sessionKm += km; return }
+        profile.distSinceRefuelKm += km
+        profile.totalTrackedKm += km
+        LiveState.sessionKm += km
+        if (profile.odometerBaselineKm > 0 && LiveState.odometerKm == null) {
+            LiveState.odometerKm = profile.odometerBaselineKm + profile.totalTrackedKm
+            LiveState.odometerSource = "בסיס ידני + מרחק נמדד"
+        }
+    }
+
+    private fun integrate() {
+        val now = System.currentTimeMillis()
+        val dtH = (now - lastTickMs) / 3_600_000.0
+        lastTickMs = now
+        if (dtH <= 0 || dtH > 0.05) { lastSpeedKmh = LiveState.speedKmh; return }
+        // Only integrate fresh values: a PID that stopped answering must
+        // not keep accumulating distance/fuel from its last reading.
+        val speedFresh = demoMode || now - lastSpeedAtMs < 30_000L
+        val speed = if (speedFresh) LiveState.speedKmh else null
+        if (speed != null && lastSpeedKmh != null &&
+            (lastOdoKm == null || now - lastOdoAtMs > 60_000L)) {
+            addDistance((speed + lastSpeedKmh!!) / 2.0 * dtH)
+        }
+        lastSpeedKmh = speed
+        var rateLh = if (demoMode || now - lastFuelRateAtMs < 30_000L) LiveState.fuelRateLh else null
+        if (rateLh == null || rateLh <= 0) {
+            val maf = if (demoMode || now - lastMafAtMs < 30_000L) LiveState.mafGs else null
+            maf?.let {
+                if (it > 0) {
+                    val afr = if (profile.fuelType == "diesel") 14.5 else 14.7
+                    val density = if (profile.fuelType == "diesel") 0.835 else 0.745 // kg/L
+                    rateLh = it / afr * 3.6 / density // g/s -> L/h
+                }
+            }
+        }
+        rateLh?.let {
+            if (it in 0.0..80.0) {
+                // Session fuel only (v1.6): the since-refuel
+                // integration and its calibration were deleted.
+                LiveState.sessionFuelL += it * dtH
+            }
+        }
+    }
+
+    // ---------------- demo ----------------
+    private fun demoLoop(gen: Int) {
+        LiveState.connected = true; LiveState.adapterLabel = "מצב הדגמה"
+        LiveState.supportedPids = setOf(0x05, 0x0C, 0x0D, 0x10, 0x2F, 0x42, 0x5E, 0xA6, 0x31, 0x01)
+        LiveState.storedDtcs = listOf("P0420"); LiveState.pendingDtcs = emptyList(); LiveState.permanentDtcs = emptyList()
+        LiveState.milOn = true
+        var fuel = 62.0; var odo = 84512.0; var t = 0.0
+        lastTickMs = System.currentTimeMillis()
+        lastSummaryMs = 0L; summarySpeedMin = null; summarySpeedMax = null
+        setStatus("מצב הדגמה — נתונים מדומים")
+        // Demo must not touch the real refuel baseline or counters.
+        onFuelReading(fuel / 100.0 * profile.tankLiters, fuel, updateBaseline = false)
+        while (isCurrent(gen)) {
+            t += 1
+            val speed = maxOf(0.0, 55 + 45 * kotlin.math.sin(t / 9.0))
+            LiveState.speedKmh = speed
+            LiveState.rpm = 900 + speed * 32
+            LiveState.coolantC = minOf(92.0, 55 + t * 0.7); LiveState.coolantAtMs = System.currentTimeMillis()
+            LiveState.voltage = 14.1; LiveState.voltageAtMs = System.currentTimeMillis()
+            LiveState.fuelRateLh = 0.7 + speed * 0.075
+            LiveState.mafGs = LiveState.fuelRateLh!! * 3.4
+            odo += speed / 3600.0
+            onOdometer(odo, "הדגמה")
+            fuel = maxOf(5.0, fuel - LiveState.fuelRateLh!! / 3600.0 / profile.tankLiters * 100)
+            onFuelReading(fuel / 100.0 * profile.tankLiters, fuel, updateBaseline = false)
+            integrate()
+            try {
+                val sensors = store.customSensors()
+                if (sensors.isNotEmpty()) LiveState.customValues = sensors.associate { sensor ->
+                    sensor.id.toString() to if (sensor.name.contains("דלת"))
+                        (if (DemoElm.doorOpen) "פתוחה (הדגמה)" else "סגורה (הדגמה)")
+                    else "%.1f %s (הדגמה)".format(java.util.Locale.US, 50 + 10 * kotlin.math.sin(t / 7.0), sensor.unit)
+                }
+            } catch (_: Exception) {}
+            maybeLogSummary()
+            LiveState.lastUpdateMs = System.currentTimeMillis()
+            updateNotification()
+            Thread.sleep(1000)
+        }
+        if (isCurrent(gen)) shutdown()
+    }
+
+    // ---------------- notification ----------------
+    private fun createChannel() {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(NotificationChannel("obd", "מעקב OBD", NotificationManager.IMPORTANCE_LOW).apply {
+            description = "מצב חיבור ונתוני רכב בזמן מעקב"
+        })
+    }
+    private fun setStatus(s: String) { LiveState.status = s; updateNotification() }
+    private fun updateNotification() {
+        if (!running) return
+        val n = buildNotification(LiveState.status)
+        val text = n.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString() ?: ""
+        if (text == lastNotificationText) return // don't re-post identical notifications every second
+        lastNotificationText = text
+        val nm = getSystemService(NotificationManager::class.java)
+        try { nm.notify(1, n) } catch (_: Exception) {}
+    }
+    private fun buildNotification(status: String): Notification {
+        val open = PendingIntent.getActivity(this, 0,
+            Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        val stop = PendingIntent.getService(this, 1,
+            Intent(this, ObdService::class.java).setAction(ACTION_STOP)
+                .putExtra(EXTRA_STOP_REASON, "user"), PendingIntent.FLAG_IMMUTABLE)
+        val fuel = LiveState.fuelPct?.let { "דלק ${"%.0f".format(it)}%" } ?: ""
+        val lastRefuel = try { store.refuels(1).firstOrNull() } catch (_: Exception) { null }
+        val sinceKm = RefuelLogic.kmSinceRefuel(LiveState.odometerKm,
+            lastRefuel?.odometerKm, profile.distSinceRefuelKm)
+        val since = if (lastRefuel != null) "מאז תדלוק ${"%.0f".format(sinceKm)} ק״מ" else ""
+        val cons = consumptionText()
+        val countdown = if (LiveState.autoStopAtMs > 0) {
+            val remainMin = maxOf(0, (LiveState.autoStopAtMs - System.currentTimeMillis()) / 60000)
+            " · ייסגר בעוד כ־$remainMin דק׳"
+        } else ""
+        val text = listOf(status, fuel, since, cons).filter { it.isNotEmpty() }.joinToString(" · ") + countdown
+        return NotificationCompat.Builder(this, "obd")
+            .setSmallIcon(R.drawable.ic_shortcut)
+            .setContentTitle(if (LiveState.demo) "OBD לרכב — הדגמה" else "OBD לרכב")
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setContentIntent(open)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .addAction(0, "עצור מעקב", stop)
+            .addAction(0, "חניתי פה", PendingIntent.getBroadcast(this, 2,
+                Intent(this, ParkingReceiver::class.java)
+                    .setAction(ParkingManager.ACTION_MANUAL),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE))
+            .build()
+    }
+    private fun consumptionText(): String {
+        val refs = try { store.refuels(2) } catch (_: Exception) { emptyList() }
+        val segKm = if (refs.size == 2)
+            RefuelLogic.segmentKm(refs[0].odometerKm, refs[1].odometerKm) else null
+        val l100 = UiLogic.consumptionL100(refs.firstOrNull()?.liters, segKm) ?: return ""
+        return "${"%.1f".format(l100)} ל׳/100ק״מ"
+    }
+}

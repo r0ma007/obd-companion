@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="shortcut_start">התחל מעקב</string>
+    <string name="shortcut_start_long">התחל מעקב OBD ברקע</string>
+    <string name="shortcut_stop">עצור מעקב</string>
+    <string name="shortcut_stop_long">עצור מעקב OBD</string>
+</resources>

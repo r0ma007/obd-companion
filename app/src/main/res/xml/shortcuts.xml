@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut android:shortcutId="start_tracking" android:enabled="true"
+        android:icon="@drawable/ic_shortcut"
+        android:shortcutShortLabel="@string/shortcut_start" android:shortcutLongLabel="@string/shortcut_start_long">
+        <intent android:action="com.roman.obdcompanion.START_BACKGROUND"
+            android:targetPackage="com.roman.obdcompanion"
+            android:targetClass="com.roman.obdcompanion.TrampolineActivity"/>
+    </shortcut>
+    <shortcut android:shortcutId="stop_tracking" android:enabled="true"
+        android:icon="@drawable/ic_shortcut"
+        android:shortcutShortLabel="@string/shortcut_stop" android:shortcutLongLabel="@string/shortcut_stop_long">
+        <intent android:action="com.roman.obdcompanion.STOP_BACKGROUND"
+            android:targetPackage="com.roman.obdcompanion"
+            android:targetClass="com.roman.obdcompanion.TrampolineActivity"/>
+    </shortcut>
+</shortcuts>

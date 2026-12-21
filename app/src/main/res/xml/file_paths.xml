@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- Only the explorer log directory and export cache are shareable,
+         not the whole filesDir (DB, encrypted webhook, app log). -->
+    <files-path name="logs" path="logs/" />
+    <cache-path name="shared" path="shared/" />
+</paths>

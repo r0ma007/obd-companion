@@ -1,0 +1,187 @@
+package com.roman.obdcompanion
+
+import android.content.ContentValues
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
+
+data class Refuel(val id: Long, val at: Long, val liters: Double, val pricePerLiter: Double,
+                  val odometerKm: Double, val kmSincePrev: Double, val auto: Boolean,
+                  val totalCost: Double = 0.0, val levelBefore: Double = -1.0,
+                  val levelAfter: Double = -1.0, val confirmed: Boolean = false) {
+    /** Total paid is the source of truth (v1.6); older rows only have
+     *  price-per-liter, so derive their total for display. */
+    val totalOrDerived: Double
+        get() = if (totalCost > 0) totalCost
+            else if (pricePerLiter > 0 && liters > 0) pricePerLiter * liters else 0.0
+    val pricePerLiterOrDerived: Double
+        get() = if (totalCost > 0 && liters > 0) totalCost / liters else pricePerLiter
+}
+data class SessionRow(val id: Long, val startedAt: Long, val endedAt: Long, val km: Double, val fuelL: Double)
+data class ScanRow(val id: Long, val at: Long, val header: String, val command: String,
+                   val classification: String, val label: String, val responseHex: String)
+data class CustomSensor(val id: Long, val name: String, val header: String, val command: String,
+                        val formula: String, val unit: String)
+data class ExperimentRow(val id: Long, val at: Long, val name: String, val template: String,
+                         val eventsJson: String, val samplesText: String, val resultText: String)
+
+/**
+ * All Store instances share one SQLiteOpenHelper (review 1.3.2): several
+ * helpers on the same file, none closed and no WAL, meant concurrent
+ * service+explorer writes could hit "database is locked" silently.
+ */
+class Store(ctx: Context) {
+    private val helper = sharedHelper(ctx.applicationContext)
+    private val writableDatabase get() = helper.writableDatabase
+    private val readableDatabase get() = helper.readableDatabase
+
+    companion object {
+        @Volatile private var shared: Helper? = null
+        private fun sharedHelper(appCtx: Context): Helper =
+            shared ?: synchronized(this) { shared ?: Helper(appCtx).also { shared = it } }
+    }
+
+    private class Helper(ctx: Context) : SQLiteOpenHelper(ctx, "obd.db", null, 3) {
+        override fun onConfigure(db: SQLiteDatabase) {
+            super.onConfigure(db)
+            try { db.enableWriteAheadLogging() } catch (_: Exception) {}
+        }
+        override fun onCreate(db: SQLiteDatabase) {
+        db.execSQL("CREATE TABLE refuels(id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, liters REAL, price REAL, odo REAL, km_prev REAL, auto INTEGER, total REAL DEFAULT 0, level_before REAL DEFAULT -1, level_after REAL DEFAULT -1, confirmed INTEGER DEFAULT 0)")
+        db.execSQL("CREATE TABLE sessions(id INTEGER PRIMARY KEY AUTOINCREMENT, started INTEGER, ended INTEGER, km REAL, fuel REAL)")
+        createExplorerTables(db)
+    }
+    override fun onUpgrade(db: SQLiteDatabase, o: Int, n: Int) {
+            createExplorerTables(db)
+            if (o < 3) {
+                // v1.6 refuel simplification: total paid, gauge levels
+                // before/after, actively-confirmed flag. Existing rows
+                // survive untouched; manual rows (auto=0) were entered
+                // with pump liters, so they count as confirmed.
+                fun addCol(sql: String) { try { db.execSQL(sql) } catch (_: Exception) {} }
+                addCol("ALTER TABLE refuels ADD COLUMN total REAL DEFAULT 0")
+                addCol("ALTER TABLE refuels ADD COLUMN level_before REAL DEFAULT -1")
+                addCol("ALTER TABLE refuels ADD COLUMN level_after REAL DEFAULT -1")
+                addCol("ALTER TABLE refuels ADD COLUMN confirmed INTEGER DEFAULT 0")
+                try { db.execSQL("UPDATE refuels SET confirmed=1 WHERE auto=0") } catch (_: Exception) {}
+            }
+        }
+        private fun createExplorerTables(db: SQLiteDatabase) {
+            db.execSQL("CREATE TABLE IF NOT EXISTS scan_results(id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, header TEXT, command TEXT, classification TEXT, label TEXT, response TEXT)")
+            db.execSQL("CREATE TABLE IF NOT EXISTS custom_sensors(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, header TEXT, command TEXT, formula TEXT, unit TEXT)")
+            db.execSQL("CREATE TABLE IF NOT EXISTS experiments(id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, name TEXT, template TEXT, events TEXT, samples TEXT, result TEXT)")
+        }
+    }
+
+    fun addRefuel(at: Long, liters: Double, price: Double, odo: Double, kmPrev: Double, auto: Boolean,
+                  total: Double = 0.0, levelBefore: Double = -1.0, levelAfter: Double = -1.0,
+                  confirmed: Boolean = false): Long =
+        writableDatabase.insert("refuels", null, ContentValues().apply {
+            put("at", at); put("liters", liters); put("price", price); put("odo", odo)
+            put("km_prev", kmPrev); put("auto", if (auto) 1 else 0)
+            put("total", total); put("level_before", levelBefore)
+            put("level_after", levelAfter); put("confirmed", if (confirmed) 1 else 0)
+        })
+    fun deleteRefuel(id: Long) { writableDatabase.delete("refuels", "id=?", arrayOf(id.toString())) }
+    fun updateRefuel(id: Long, liters: Double, price: Double, total: Double = -1.0,
+                     confirmed: Boolean? = null, levelAfter: Double? = null) {
+        writableDatabase.update("refuels", ContentValues().apply {
+            put("liters", liters); put("price", price)
+            if (total >= 0) put("total", total)
+            confirmed?.let { put("confirmed", if (it) 1 else 0) }
+            levelAfter?.let { put("level_after", it) }
+        }, "id=?", arrayOf(id.toString()))
+    }
+    fun refuelById(id: Long): Refuel? =
+        readableDatabase.query("refuels", null, "id=?", arrayOf(id.toString()), null, null, null)
+            .use { c -> if (c.moveToNext()) rowToRefuel(c) else null }
+    fun refuels(limit: Int = 50): List<Refuel> {
+        val out = mutableListOf<Refuel>()
+        readableDatabase.query("refuels", null, null, null, null, null, "at DESC, id DESC", limit.toString()).use { c ->
+            while (c.moveToNext()) out += rowToRefuel(c)
+        }
+        return out
+    }
+    private fun rowToRefuel(c: android.database.Cursor): Refuel {
+        fun dbl(name: String, def: Double): Double {
+            val i = c.getColumnIndex(name); return if (i >= 0 && !c.isNull(i)) c.getDouble(i) else def
+        }
+        fun int(name: String, def: Int): Int {
+            val i = c.getColumnIndex(name); return if (i >= 0 && !c.isNull(i)) c.getInt(i) else def
+        }
+        return Refuel(c.getLong(0), c.getLong(1), c.getDouble(2), c.getDouble(3), c.getDouble(4),
+            c.getDouble(5), c.getInt(6) == 1,
+            totalCost = dbl("total", 0.0), levelBefore = dbl("level_before", -1.0),
+            levelAfter = dbl("level_after", -1.0), confirmed = int("confirmed", 0) == 1)
+    }
+    fun addSession(started: Long, ended: Long, km: Double, fuel: Double) {
+        if (km < 0.05 && fuel < 0.01) return
+        writableDatabase.insert("sessions", null, ContentValues().apply {
+            put("started", started); put("ended", ended); put("km", km); put("fuel", fuel)
+        })
+    }
+    fun sessions(limit: Int = 30): List<SessionRow> {
+        val out = mutableListOf<SessionRow>()
+        readableDatabase.query("sessions", null, null, null, null, null, "started DESC", limit.toString()).use { c ->
+            while (c.moveToNext()) out += SessionRow(c.getLong(0), c.getLong(1), c.getLong(2), c.getDouble(3), c.getDouble(4))
+        }
+        return out
+    }
+
+    // ---------- PID explorer ----------
+    fun saveScanResults(rows: List<ScanRow>) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for (r in rows) db.insert("scan_results", null, ContentValues().apply {
+                put("at", r.at); put("header", r.header); put("command", r.command)
+                put("classification", r.classification); put("label", r.label); put("response", r.responseHex)
+            })
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+    }
+    fun scanResults(onlyPositive: Boolean = false, limit: Int = 2000): List<ScanRow> {
+        val out = mutableListOf<ScanRow>()
+        val sel = if (onlyPositive) "classification='POSITIVE'" else null
+        readableDatabase.query("scan_results", null, sel, null, null, null, "at DESC, header, command", limit.toString()).use { c ->
+            while (c.moveToNext()) out += ScanRow(c.getLong(0), c.getLong(1), c.getString(2) ?: "",
+                c.getString(3) ?: "", c.getString(4) ?: "", c.getString(5) ?: "", c.getString(6) ?: "")
+        }
+        return out
+    }
+    fun clearScanResults() { writableDatabase.delete("scan_results", null, null) }
+
+    fun addCustomSensor(name: String, header: String, command: String, formula: String, unit: String): Long =
+        writableDatabase.insert("custom_sensors", null, ContentValues().apply {
+            put("name", name); put("header", header); put("command", command); put("formula", formula); put("unit", unit)
+        })
+    fun updateCustomSensor(s: CustomSensor) {
+        writableDatabase.update("custom_sensors", ContentValues().apply {
+            put("name", s.name); put("header", s.header); put("command", s.command)
+            put("formula", s.formula); put("unit", s.unit)
+        }, "id=?", arrayOf(s.id.toString()))
+    }
+    fun deleteCustomSensor(id: Long) { writableDatabase.delete("custom_sensors", "id=?", arrayOf(id.toString())) }
+    fun customSensors(): List<CustomSensor> {
+        val out = mutableListOf<CustomSensor>()
+        readableDatabase.query("custom_sensors", null, null, null, null, null, "name").use { c ->
+            while (c.moveToNext()) out += CustomSensor(c.getLong(0), c.getString(1) ?: "", c.getString(2) ?: "",
+                c.getString(3) ?: "", c.getString(4) ?: "", c.getString(5) ?: "")
+        }
+        return out
+    }
+
+    fun saveExperiment(name: String, template: String, eventsJson: String, samplesText: String, resultText: String): Long =
+        writableDatabase.insert("experiments", null, ContentValues().apply {
+            put("at", System.currentTimeMillis()); put("name", name); put("template", template)
+            put("events", eventsJson); put("samples", samplesText); put("result", resultText)
+        })
+    fun experiments(limit: Int = 50): List<ExperimentRow> {
+        val out = mutableListOf<ExperimentRow>()
+        readableDatabase.query("experiments", null, null, null, null, null, "at DESC", limit.toString()).use { c ->
+            while (c.moveToNext()) out += ExperimentRow(c.getLong(0), c.getLong(1), c.getString(2) ?: "",
+                c.getString(3) ?: "", c.getString(4) ?: "", c.getString(5) ?: "", c.getString(6) ?: "")
+        }
+        return out
+    }
+}

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Night: dialog buttons/menus use bright mint (10.5:1 on dark),
+         not dark teal (2.56:1) — Roman 2026-12-21. -->
+    <style name="AppTheme" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="colorPrimary">#5EEAD4</item>
+        <item name="colorAccent">#FFC46B</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>

@@ -1,0 +1,40 @@
+# Android / Gradle
+.gradle/
+.kotlin/
+build/
+app/build/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Local configuration
+local.properties
+.idea/
+*.iml
+
+# Signing — never commit keys or passwords
+signing.properties
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+
+# Secrets / environment
+.env
+.env.*
+!/.env.example
+*secret*
+*credentials*
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.swp
+*~
+
+# Build outputs
+*.apk
+*.aab
+*.apks
