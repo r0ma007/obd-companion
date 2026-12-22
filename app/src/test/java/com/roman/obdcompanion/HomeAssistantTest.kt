@@ -75,6 +75,28 @@ class HomeAssistantTest {
         assertFalse(periodic(27.5, 41156.0, t, null, 41160.0, t + 6 * 60_000))   // no valid fuel
     }
 
+    @Test fun permanentHttpFailureClassification() {
+        // v1.6.5: rejected webhook address never retries the queue.
+        for (code in listOf(400, 401, 403, 404, 410))
+            assertTrue("HTTP $code permanent", HaLogic.isPermanentHttpFailure(code))
+        // Transient: timeout / rate-limit / server / success / network.
+        for (code in listOf(200, 204, 301, 408, 429, 500, 502, 503, 0, -1))
+            assertFalse("HTTP $code transient", HaLogic.isPermanentHttpFailure(code))
+    }
+
+    @Test fun odometerDoubleRoundTripExact() {
+        // v1.6.5: tenths at ~41,250 km must survive storage exactly;
+        // a Float round-trip moves it by more than the 0.001 threshold.
+        val v = 41250.3
+        assertEquals(v, HaLogic.decodeDouble(HaLogic.encodeDouble(v)), 0.0)
+        // A Float round-trip at this magnitude moves some tenths by
+        // more than the 0.001 change threshold (41250.1 -> 41250.1016).
+        assertTrue(kotlin.math.abs(41250.1.toFloat().toDouble() - 41250.1) > 0.001)
+        assertEquals(41250.1, HaLogic.decodeDouble(HaLogic.encodeDouble(41250.1)), 0.0)
+        assertEquals(41156.0, HaLogic.decodeDouble(HaLogic.encodeDouble(41156.0)), 0.0)
+        assertEquals(0.1, HaLogic.decodeDouble(HaLogic.encodeDouble(0.1)), 0.0)
+    }
+
     @Test fun iso8601Format() {
         assertEquals("1970-01-01T00:00:00Z", HaLogic.iso8601(0L))
         assertTrue(HaLogic.iso8601(1_700_000_000_000L).startsWith("2023-11-14T"))

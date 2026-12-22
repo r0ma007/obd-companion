@@ -71,12 +71,31 @@ class ClassicTransport(private val ctx: Context) : Transport {
     }
 }
 
+/** Pure BLE write-type choice, unit-tested (v1.6.5). */
+object BleWriteLogic {
+    /**
+     * Write-without-response only when the characteristic supports it;
+     * some UART adapters (CC2541/HM-10 style) expose PROPERTY_WRITE
+     * only, and a hard-coded NO_RESPONSE write fails silently there.
+     */
+    fun writeType(properties: Int): Int =
+        if (properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE != 0)
+            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+        else BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+
+    fun needsResponse(properties: Int): Boolean =
+        writeType(properties) == BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+}
+
 @SuppressLint("MissingPermission")
 class BleTransport(private val ctx: Context) : Transport {
     private var gatt: BluetoothGatt? = null
     private var writeChar: BluetoothGattCharacteristic? = null
     @Volatile private var closed = false
     @Volatile private var ready = false
+    // Write-with-response completion (v1.6.5): one chunk in flight.
+    @Volatile private var writeLatch: java.util.concurrent.CountDownLatch? = null
+    @Volatile private var writeStatus = BluetoothGatt.GATT_FAILURE
 
     override fun connect(address: String, listener: Transport.Listener): Boolean {
         val adapter = (ctx.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter ?: return false
@@ -141,6 +160,9 @@ class BleTransport(private val ctx: Context) : Transport {
             override fun onCharacteristicChanged(g: BluetoothGatt, ch: BluetoothGattCharacteristic, value: ByteArray) {
                 if (value.isNotEmpty()) listener.onData(value)
             }
+            override fun onCharacteristicWrite(g: BluetoothGatt, ch: BluetoothGattCharacteristic, status: Int) {
+                writeStatus = status; writeLatch?.countDown()
+            }
         }
         gatt = device.connectGatt(ctx, false, cb, BluetoothDevice.TRANSPORT_LE)
         val discovered = latch.await(15, java.util.concurrent.TimeUnit.SECONDS)
@@ -159,25 +181,38 @@ class BleTransport(private val ctx: Context) : Transport {
     }
     override fun write(bytes: ByteArray): Boolean {
         val g = gatt ?: return false; val ch = writeChar ?: return false
+        // v1.6.5: match the write type to the characteristic. A
+        // WRITE-only characteristic silently drops NO_RESPONSE writes.
+        val type = BleWriteLogic.writeType(ch.properties)
+        val withResponse = BleWriteLogic.needsResponse(ch.properties)
         var off = 0
         while (off < bytes.size) {
             val chunk = bytes.copyOfRange(off, minOf(off + 20, bytes.size)); off += chunk.size
+            val latch = if (withResponse) java.util.concurrent.CountDownLatch(1) else null
+            if (latch != null) { writeStatus = BluetoothGatt.GATT_FAILURE; writeLatch = latch }
             val sent = try {
                 if (android.os.Build.VERSION.SDK_INT >= 33) {
-                    g.writeCharacteristic(ch, chunk, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE) == BluetoothGatt.GATT_SUCCESS
+                    g.writeCharacteristic(ch, chunk, type) == BluetoothGatt.GATT_SUCCESS
                 } else {
                     @Suppress("DEPRECATION") ch.value = chunk
-                    ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                    ch.writeType = type
                     @Suppress("DEPRECATION") g.writeCharacteristic(ch)
                 }
             } catch (e: Exception) { false }
-            if (!sent) return false
-            Thread.sleep(30)
+            if (!sent) { writeLatch = null; return false }
+            if (latch != null) {
+                // One chunk in flight: wait for the adapter's ack
+                // (bounded, so a dead link cannot wedge the poller).
+                val acked = latch.await(2, java.util.concurrent.TimeUnit.SECONDS)
+                writeLatch = null
+                if (!acked || writeStatus != BluetoothGatt.GATT_SUCCESS || closed) return false
+            } else Thread.sleep(30)
         }
         return true
     }
     override fun close() {
         closed = true; ready = false
+        writeLatch?.countDown() // unblock a waiting write-with-response
         try { gatt?.disconnect() } catch (_: Exception) {}
         try { gatt?.close() } catch (_: Exception) {}
         gatt = null; writeChar = null

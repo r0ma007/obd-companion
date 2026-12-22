@@ -103,14 +103,17 @@ class Store(ctx: Context) {
         return out
     }
     private fun rowToRefuel(c: android.database.Cursor): Refuel {
+        // Every field by column name (v1.6.5): positional indices
+        // silently swap values if a migration ever reorders columns.
         fun dbl(name: String, def: Double): Double {
             val i = c.getColumnIndex(name); return if (i >= 0 && !c.isNull(i)) c.getDouble(i) else def
         }
         fun int(name: String, def: Int): Int {
             val i = c.getColumnIndex(name); return if (i >= 0 && !c.isNull(i)) c.getInt(i) else def
         }
-        return Refuel(c.getLong(0), c.getLong(1), c.getDouble(2), c.getDouble(3), c.getDouble(4),
-            c.getDouble(5), c.getInt(6) == 1,
+        fun lng(name: String): Long = c.getLong(c.getColumnIndexOrThrow(name))
+        return Refuel(lng("id"), lng("at"), dbl("liters", 0.0), dbl("price", 0.0),
+            dbl("odo", 0.0), dbl("km_prev", 0.0), int("auto", 0) == 1,
             totalCost = dbl("total", 0.0), levelBefore = dbl("level_before", -1.0),
             levelAfter = dbl("level_after", -1.0), confirmed = int("confirmed", 0) == 1)
     }

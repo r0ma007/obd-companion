@@ -11,7 +11,9 @@ import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import androidx.core.app.NotificationCompat
 import kotlin.math.abs
 
@@ -97,6 +99,21 @@ class ObdService : Service() {
     private var clusterFuelValid: Boolean? = null
     private var lastNotificationText = ""
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    // Deferred final stop (v1.6.5): shutdown started a parking capture
+    // search; the FGS stays alive (location type) until the search
+    // finishes or the hard timeout fires, so Android does not starve
+    // GPS samples to a background app without background-location
+    // permission. A new start cancels the wait; a second stop ends it.
+    @Volatile private var awaitingParkingCapture = false
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val parkingDeferTimeout = Runnable {
+        synchronized(lifecycleLock) {
+            if (awaitingParkingCapture && !running) {
+                LiveState.addLog("Parking capture wait timed out — closing service")
+                finalizeStopLocked()
+            }
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -135,8 +152,18 @@ class ObdService : Service() {
                         if (!fgOk) {
                             LiveState.addLog("startForeground failed — not starting tracking")
                             LiveState.status = "ההפעלה נחסמה על ידי המערכת"
-                            stopSelf()
+                            // A parking search may still be finishing;
+                            // its timeout/callback closes the service.
+                            if (!awaitingParkingCapture) stopSelf()
                             return START_NOT_STICKY
+                        }
+                        // New session supersedes a deferred parking stop:
+                        // the search keeps running, its callback will
+                        // see running=true and not close anything.
+                        if (awaitingParkingCapture) {
+                            awaitingParkingCapture = false
+                            mainHandler.removeCallbacks(parkingDeferTimeout)
+                            LiveState.addLog("Tracking restarted during parking search — deferred stop cancelled")
                         }
                         demoMode = intent?.getBooleanExtra(EXTRA_DEMO, false) ?: false
                         running = true
@@ -221,9 +248,30 @@ class ObdService : Service() {
         }
     }
 
+    /** Final stop after a deferred parking search. Caller holds lifecycleLock. */
+    private fun finalizeStopLocked() {
+        awaitingParkingCapture = false
+        mainHandler.removeCallbacks(parkingDeferTimeout)
+        try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
+        if (instance == this) instance = null
+        stopSelf()
+    }
+
+    private fun onParkingCaptureFinished() {
+        synchronized(lifecycleLock) {
+            if (awaitingParkingCapture && !running) {
+                LiveState.addLog("Parking capture finished — closing service")
+                finalizeStopLocked()
+            }
+        }
+    }
+
     fun shutdown(reason: String = stopReason) {
         synchronized(lifecycleLock) {
             if (!running && instance == null) return
+            // Second stop while waiting for a parking search: the user
+            // wants out now; close immediately (record already saved).
+            if (!running && awaitingParkingCapture) { finalizeStopLocked(); return }
             generation++ // any worker from this session exits its loops
             stopReason = reason
             try { profile.recordStop(reason) } catch (_: Exception) {}
@@ -245,6 +293,7 @@ class ObdService : Service() {
             }
             // Manual/external stop at standstill = parking starts now
             // (v1.4). Disconnect already captured? Dedupe merges it.
+            var deferStopForCapture = false
             if (!demoMode && !parkingCapturedThisConnection &&
                 ((wasConnectedThisSession && LiveState.connected &&
                     (reason == "user" || reason == "external") &&
@@ -252,9 +301,16 @@ class ObdService : Service() {
                  // Auto-stop after a drive whose disconnect was at speed
                  // or with a stale speed: parking starts at disconnect.
                  (pendingParkingSinceMs > 0 || droveThisConnection))) {
-                ParkingManager.capture(this, "auto",
+                // v1.6.5: if a location search actually starts (or one
+                // is already running), keep the FGS alive until it
+                // finishes — after stopSelf, Android starves GPS to a
+                // background app without background-location permission
+                // and the parking would end up time-only. Skipped or
+                // instant captures never defer.
+                val searching = ParkingManager.capture(this, "auto",
                     if (pendingParkingSinceMs > 0) pendingParkingSinceMs
-                    else System.currentTimeMillis())
+                    else System.currentTimeMillis()) { onParkingCaptureFinished() }
+                deferStopForCapture = ParkingLogic.deferShutdownForCapture(searching)
                 parkingCapturedThisConnection = true
                 droveThisConnection = false
                 pendingParkingSinceMs = 0L
@@ -274,9 +330,20 @@ class ObdService : Service() {
                     LiveState.sessionKm, LiveState.sessionFuelL)
                 sessionStartMs = 0
             }
-            try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
-            instance = null
-            stopSelf()
+            if (deferStopForCapture) {
+                // Stay foreground (location type) until the capture
+                // callback or the hard timeout closes the service.
+                awaitingParkingCapture = true
+                LiveState.status = "מאתר מיקום חניה…"
+                lastNotificationText = ""
+                startForegroundCompat(buildNotification("מאתר מיקום חניה…"))
+                mainHandler.removeCallbacks(parkingDeferTimeout)
+                mainHandler.postDelayed(parkingDeferTimeout,
+                    ParkingLogic.CAPTURE_DEFER_TIMEOUT_MS)
+                LiveState.addLog("Service stays foreground until parking capture finishes")
+            } else {
+                finalizeStopLocked()
+            }
         }
     }
 
@@ -284,6 +351,8 @@ class ObdService : Service() {
         try {
             networkCallback?.let { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) }
         } catch (_: Exception) {}
+        mainHandler.removeCallbacks(parkingDeferTimeout)
+        awaitingParkingCapture = false
         if (running) shutdown(); super.onDestroy()
     }
 
@@ -593,15 +662,14 @@ class ObdService : Service() {
                 values[sensor.id.toString()] = "חיישן לא תקין — נחסם"
                 continue
             }
+            val header = sensor.header.uppercase().ifEmpty { "7DF" }
             try {
-                val header = sensor.header.uppercase().ifEmpty { "7DF" }
                 if (header != "7DF") {
                     elm.cmd("ATSH$header")
                     val respId = header.toIntOrNull(16)?.plus(8)
                     if (respId != null) elm.cmd("ATCRA%03X".format(respId))
                 }
                 val resp = elm.cmd(sensor.command.uppercase(), 3000)
-                if (header != "7DF") { elm.cmd("ATAR"); elm.cmd("ATSH7DF") }
                 val payload = PidUtil.payload(sensor.command, resp)
                 values[sensor.id.toString()] = if (payload == null) "אין תשובה"
                 else {
@@ -610,21 +678,36 @@ class ObdService : Service() {
                     else PidUtil.hex(payload)
                 }
             } catch (_: Exception) {
-                try { elm.cmd("ATAR"); elm.cmd("ATSH7DF") } catch (_: Exception) {}
+                // Restore happens in finally either way.
+            } finally {
+                // Always clear the receive filter / restore the header,
+                // even when the sensor command threw (v1.6.5 cleanup;
+                // the catch did this before, finally cannot be skipped).
+                if (header != "7DF") {
+                    try { elm.cmd("ATAR"); elm.cmd("ATSH7DF") } catch (_: Exception) {}
+                }
             }
         }
         LiveState.customValues = values
     }
 
     private fun tryHyundaiCluster(elm: Elm, needOdo: Boolean) {
+        var data: List<Int>? = null
         try {
             elm.cmd("ATSH7C6"); elm.cmd("ATCRA7CE")
             val resp = elm.cmd("22B002", 6000)
-            val data = Elm.parseCluster(resp)
+            data = Elm.parseCluster(resp)
+        } catch (_: Exception) {
+            data = null
+        } finally {
             // ATAR clears the receive filter; bare ATCRA is rejected by
             // ELM327 ("?") and left standard PIDs blocked (v1.1 bug).
-            elm.cmd("ATAR"); elm.cmd("ATSH7DF")
-            if (data == null) return
+            // finally (v1.6.5 cleanup): restore even when 22B002 threw.
+            try { elm.cmd("ATAR"); elm.cmd("ATSH7DF") } catch (_: Exception) {}
+        }
+        run {
+            val clusterData = data ?: return
+            val data = clusterData
             val values = Elm.clusterValues(data, profile.tankLiters)
             // Cluster fuel validity transitions only (v1.6.4): the
             // fuel byte reads 0xFF with the car off; logging every
@@ -655,8 +738,6 @@ class ObdService : Service() {
                 val update = Elm.clusterFuelUpdate(fuelL, profile.tankLiters, firstFuelThisSession)
                 onFuelReading(fuelL, update.pct, updateBaseline = update.runRefuelCheck)
             }
-        } catch (e: Exception) {
-            try { elm.cmd("ATAR"); elm.cmd("ATSH7DF") } catch (_: Exception) {}
         }
     }
 

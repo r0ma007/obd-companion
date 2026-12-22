@@ -220,7 +220,7 @@ class ParkingTab(private val activity: AppCompatActivity) : SensorEventListener,
             setPadding(dp(16), dp(14), dp(16), dp(14)); elevation = dp(2).toFloat()
             layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) }
         }
-        activeView = tv("אין חניה בתשלום פעילה", 17f, textMain, bold = true)
+        activeView = tv("עוד לא נשמרה חניה", 17f, textMain, bold = true)
         card.addView(activeView)
         timerView = tv("", 30f, accent, bold = true)
         card.addView(timerView)
@@ -523,7 +523,7 @@ class ParkingTab(private val activity: AppCompatActivity) : SensorEventListener,
 
     private fun endParking() {
         val ended = ParkingManager.endActive(activity)
-        if (ended == null) Toast.makeText(activity, "אין חניה בתשלום פעילה", Toast.LENGTH_SHORT).show()
+        if (ended == null) Toast.makeText(activity, "אין חניה פעילה", Toast.LENGTH_SHORT).show()
         else Toast.makeText(activity,
             "החניה הסתיימה · ${ParkingLogic.formatElapsed(ended.elapsedMs(System.currentTimeMillis()))}",
             Toast.LENGTH_LONG).show()
@@ -557,7 +557,7 @@ class ParkingTab(private val activity: AppCompatActivity) : SensorEventListener,
     private fun editActive() {
         val rec = store.active()
         if (rec == null) {
-            Toast.makeText(activity, "אין חניה בתשלום פעילה לעריכה", Toast.LENGTH_SHORT).show(); return
+            Toast.makeText(activity, "אין חניה פעילה לעריכה", Toast.LENGTH_SHORT).show(); return
         }
         val timeFmt = SimpleDateFormat("HH:mm", Locale("he"))
         val startInput = EditText(activity).apply {
@@ -599,7 +599,7 @@ class ParkingTab(private val activity: AppCompatActivity) : SensorEventListener,
     private fun reminderDialog() {
         val rec = store.active()
         if (rec == null) {
-            Toast.makeText(activity, "אין חניה בתשלום פעילה", Toast.LENGTH_SHORT).show(); return
+            Toast.makeText(activity, "אין חניה פעילה", Toast.LENGTH_SHORT).show(); return
         }
         val options = arrayOf("בעוד שעה", "בעוד שעתיים", "בעוד 3 שעות",
             "עד שעה מסוימת…", "בטל תזכורת")
@@ -684,18 +684,19 @@ class ParkingTab(private val activity: AppCompatActivity) : SensorEventListener,
         val now = System.currentTimeMillis()
         val active = store.active()
         if (active == null) {
-            // "Active" = a paid-parking timer is running, not "the car
-            // is parked somewhere" (Roman, v1.6.3). Show the last
-            // parking separately so the two are never confused.
+            // v1.6.5 (Roman): no "no active paid parking" label — just
+            // show how long ago the last parking started. Refresh runs
+            // every second while the tab is visible, so it stays current.
             val last = store.all().firstOrNull()
             activeView.text = when {
                 ParkingManager.searching -> "מחפש מיקום חניה…"
-                last == null -> "אין חניה בתשלום פעילה\nעוד לא נשמרה חניה"
+                last == null -> "עוד לא נשמרה חניה"
                 else -> {
                     val df = SimpleDateFormat("dd/MM HH:mm", Locale("he"))
                     val where = last.address
                         ?: if (last.lat != null) "מיקום שמור" else "בלי מיקום שמור"
-                    "אין חניה בתשלום פעילה\nחניה אחרונה: $where · ${df.format(Date(last.startedAtMs))}"
+                    "${ParkingLogic.formatSinceParked(now - last.startedAtMs)}\n" +
+                        "$where · התחלה ${df.format(Date(last.startedAtMs))}"
                 }
             }
             timerView.text = ""

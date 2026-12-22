@@ -80,6 +80,30 @@ class ParkingTest {
         assertEquals("דרום־מערב", ParkingLogic.compassText(225.0))
     }
 
+    @Test fun sinceParkedFormat() {
+        // v1.6.5: time since last parking instead of a paid-state label.
+        assertEquals("חנית עכשיו", ParkingLogic.formatSinceParked(0))
+        assertEquals("חנית עכשיו", ParkingLogic.formatSinceParked(59_000))
+        assertEquals("חנית לפני דקה", ParkingLogic.formatSinceParked(60_000))
+        assertEquals("חנית לפני 5 דקות", ParkingLogic.formatSinceParked(5 * 60_000L))
+        assertEquals("חנית לפני 59 דקות", ParkingLogic.formatSinceParked(59 * 60_000L))
+        assertEquals("חנית לפני 1:00 שעות", ParkingLogic.formatSinceParked(60 * 60_000L))
+        assertEquals("חנית לפני 2:35 שעות", ParkingLogic.formatSinceParked(155 * 60_000L))
+        assertEquals("חנית לפני 23:59 שעות", ParkingLogic.formatSinceParked(1439 * 60_000L))
+        assertEquals("חנית לפני יום", ParkingLogic.formatSinceParked(24 * 3_600_000L))
+        assertEquals("חנית לפני 3 ימים", ParkingLogic.formatSinceParked(3 * 24 * 3_600_000L))
+        assertEquals("חנית עכשיו", ParkingLogic.formatSinceParked(-5_000))
+    }
+
+    @Test fun deferShutdownOnlyWhileSearching() {
+        // v1.6.5: FGS stays alive only for a running capture search,
+        // with a hard cap of search window + margin.
+        assertTrue(ParkingLogic.deferShutdownForCapture(captureSearching = true))
+        assertFalse(ParkingLogic.deferShutdownForCapture(captureSearching = false))
+        assertEquals(ParkingLogic.SEARCH_WINDOW_MS + 15_000L,
+            ParkingLogic.CAPTURE_DEFER_TIMEOUT_MS)
+    }
+
     @Test fun captureDecisionAfterDrive() {
         // Home case (v1.6.3): drove, car slept, speed stale -> capture.
         assertEquals(ParkingLogic.CaptureDecision.CAPTURE,

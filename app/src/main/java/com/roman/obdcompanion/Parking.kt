@@ -99,6 +99,36 @@ object ParkingLogic {
         return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%d:%02d".format(m, s)
     }
 
+    /**
+     * "חנית לפני …" for the parking tab (v1.6.5, Roman: no need to say
+     * there is no active paid parking — just show time since the last
+     * parking). Minutes under an hour, H:MM hours up to a day, then days.
+     */
+    fun formatSinceParked(elapsedMs: Long): String {
+        val totalMin = maxOf(0L, elapsedMs) / 60_000L
+        return when {
+            totalMin < 1 -> "חנית עכשיו"
+            totalMin == 1L -> "חנית לפני דקה"
+            totalMin < 60 -> "חנית לפני $totalMin דקות"
+            totalMin < 24 * 60 -> "חנית לפני %d:%02d שעות".format(totalMin / 60, totalMin % 60)
+            totalMin < 48 * 60 -> "חנית לפני יום"
+            else -> "חנית לפני ${totalMin / (24 * 60)} ימים"
+        }
+    }
+
+    /**
+     * v1.6.5: when a capture search starts inside service shutdown,
+     * the foreground service must stay alive until the search ends —
+     * without ACCESS_BACKGROUND_LOCATION, Android 11+ starves GPS
+     * samples to a background app once the FGS is gone. Only a search
+     * that is actually running defers the final stop; a skipped or
+     * instantly-finished capture never does.
+     */
+    fun deferShutdownForCapture(captureSearching: Boolean): Boolean = captureSearching
+
+    /** Hard cap for the deferred stop: search window + margin. */
+    const val CAPTURE_DEFER_TIMEOUT_MS = SEARCH_WINDOW_MS + 15_000L
+
     fun formatDistance(m: Double): String =
         if (m < 1000) "כ־${m.toInt()} מ׳" else "כ־%.1f ק״מ".format(Locale.US, m / 1000.0)
 
@@ -248,13 +278,19 @@ object ParkingManager {
      * manual: up to 30 s), stopping early on a good fix. [startedAtMs]
      * is the disconnect/press time — the timer never loses search time.
      * Callback (main thread) gets the saved record.
+     *
+     * Returns true when a location search is running (started here or
+     * merged into one already running) and [onDone] will fire at its
+     * finish; false when the capture was skipped or finished at once
+     * (v1.6.5 — service shutdown uses this to decide whether to stay
+     * in the foreground until the search ends).
      */
     fun capture(ctx: Context, source: String, startedAtMs: Long,
-                onDone: ((ParkingRecord) -> Unit)? = null) {
+                onDone: ((ParkingRecord) -> Unit)? = null): Boolean {
         val appCtx = ctx.applicationContext
         val store = ParkingStore(appCtx)
         if (source == "auto" && !store.autoEnabled) {
-            AppLog.log("Parking capture skipped: auto capture disabled in settings"); return
+            AppLog.log("Parking capture skipped: auto capture disabled in settings"); return false
         }
         if (!hasLocationPermission(appCtx)) {
             // Time-only record: the timer still works, location can be
@@ -262,14 +298,14 @@ object ParkingManager {
             val rec = saveRecord(appCtx, source, startedAtMs, null)
             AppLog.log("Parking record saved (time only, no location permission)")
             onDone?.let { Handler(Looper.getMainLooper()).post { it(rec) } }
-            return
+            return false
         }
         synchronized(captureLock) {
             if (searching) {
                 // Manual during auto search: attach, never silently drop.
                 AppLog.log("Parking capture merged into running location search (source=$source)")
                 onDone?.let { pendingCallbacks += it }
-                return
+                return true
             }
             searching = true
         }
@@ -346,6 +382,7 @@ object ParkingManager {
             if (!requested) finish()
             else handler.postDelayed({ finish() }, windowMs)
         }
+        return true
     }
 
     private fun lastKnownRecent(ctx: Context): Fix? {

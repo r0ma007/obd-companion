@@ -99,6 +99,24 @@ object HaLogic {
     fun retryDue(failedAttempts: Int, lastAttemptAtMs: Long, nowMs: Long): Boolean =
         lastAttemptAtMs <= 0 || nowMs - lastAttemptAtMs >= retryDelayMs(failedAttempts)
 
+    /**
+     * Permanent HTTP failure (v1.6.5): the webhook address itself is
+     * rejected (wrong/revoked ID, bad request) and retrying the queue
+     * forever cannot fix it. 408/429 and 5xx are transient and keep
+     * the queue + backoff, as do network errors (no HTTP code).
+     */
+    fun isPermanentHttpFailure(code: Int): Boolean =
+        code == 400 || code == 401 || code == 403 || code == 404 || code == 410
+
+    /**
+     * Exact Double storage in SharedPreferences (v1.6.5): an odometer
+     * with tenths (generic PID A6) does not survive a 32-bit Float at
+     * ~41,250 km (spacing ~0.004 km, above the 0.001 change threshold
+     * and breaking pending equality). Store raw bits in a Long.
+     */
+    fun encodeDouble(v: Double): Long = java.lang.Double.doubleToRawLongBits(v)
+    fun decodeDouble(bits: Long): Double = java.lang.Double.longBitsToDouble(bits)
+
     private fun num(v: Double): String {
         val rounded = Math.round(v * 10.0) / 10.0
         return if (rounded == Math.floor(rounded)) rounded.toLong().toString()
@@ -146,16 +164,35 @@ class HaStore(ctx: Context) {
         // leak into it.
         p.edit().putString("urlEnc", Base64.encodeToString(combined, Base64.NO_WRAP))
             .remove("pendingPayload").remove("pendingLiters").remove("pendingOdoKm")
+            .remove("pendingOdoKmBits")
             .remove("pendingAttempts").remove("lastSentLiters")
-            .remove("lastSentOdoKm").remove("lastSentAt").commit()
+            .remove("lastSentOdoKm").remove("lastSentOdoKmBits").remove("lastSentAt").commit()
         true
     } catch (_: Exception) { false }
 
     fun clearWebhookUrl() {
         p.edit().remove("urlEnc").remove("pendingPayload").remove("pendingLiters")
-            .remove("pendingOdoKm").remove("pendingAttempts")
-            .remove("lastSentLiters").remove("lastSentOdoKm").remove("lastSentAt")
+            .remove("pendingOdoKm").remove("pendingOdoKmBits").remove("pendingAttempts")
+            .remove("lastSentLiters").remove("lastSentOdoKm").remove("lastSentOdoKmBits").remove("lastSentAt")
             .remove("lastAttemptAt").commit()
+    }
+
+    /**
+     * Exact odometer storage (v1.6.5): Double raw bits in a Long key,
+     * reading the legacy Float key when the bits key is absent
+     * (migration from <=1.6.4; the Float value is approximate but it
+     * is only a dedupe baseline). Writing removes the legacy key.
+     */
+    private fun getOdoKm(bitsKey: String, legacyKey: String): Double? {
+        if (p.contains(bitsKey))
+            return HaLogic.decodeDouble(p.getLong(bitsKey, 0L)).takeIf { it.isFinite() }
+        return p.getFloat(legacyKey, Float.NaN).toDouble().takeIf { it.isFinite() }
+    }
+    private fun putOdoKm(bitsKey: String, legacyKey: String, v: Double?) {
+        p.edit().apply {
+            remove(legacyKey)
+            if (v == null) remove(bitsKey) else putLong(bitsKey, HaLogic.encodeDouble(v))
+        }.apply()
     }
 
     var lastSentLiters: Double?
@@ -165,10 +202,8 @@ class HaStore(ctx: Context) {
         }.apply()
 
     var lastSentOdoKm: Double?
-        get() = p.getFloat("lastSentOdoKm", Float.NaN).toDouble().takeIf { it.isFinite() }
-        set(v) = p.edit().apply {
-            if (v == null) remove("lastSentOdoKm") else putFloat("lastSentOdoKm", v.toFloat())
-        }.apply()
+        get() = getOdoKm("lastSentOdoKmBits", "lastSentOdoKm")
+        set(v) = putOdoKm("lastSentOdoKmBits", "lastSentOdoKm", v)
     var lastSentAtMs: Long
         get() = p.getLong("lastSentAt", 0L)
         set(v) = p.edit().putLong("lastSentAt", v).apply()
@@ -190,7 +225,7 @@ class HaStore(ctx: Context) {
     var pendingPayload: String?
         get() = p.getString("pendingPayload", null)
         set(v) { p.edit().apply {
-            if (v == null) { remove("pendingPayload"); remove("pendingLiters"); remove("pendingOdoKm") }
+            if (v == null) { remove("pendingPayload"); remove("pendingLiters"); remove("pendingOdoKm"); remove("pendingOdoKmBits") }
             else putString("pendingPayload", v)
         }.commit() }
     var pendingLiters: Double?
@@ -200,10 +235,8 @@ class HaStore(ctx: Context) {
         }.apply()
     /** Odometer of the queued payload, for final-send dedupe (v1.4). */
     var pendingOdoKm: Double?
-        get() = p.getFloat("pendingOdoKm", Float.NaN).toDouble().takeIf { it.isFinite() }
-        set(v) = p.edit().apply {
-            if (v == null) remove("pendingOdoKm") else putFloat("pendingOdoKm", v.toFloat())
-        }.apply()
+        get() = getOdoKm("pendingOdoKmBits", "pendingOdoKm")
+        set(v) = putOdoKm("pendingOdoKmBits", "pendingOdoKm", v)
 
     // Synchronized: two threads creating the key at once could each
     // generate one, the second overwriting the first and orphaning a
@@ -356,6 +389,7 @@ object HaSender {
         Thread {
             val store = HaStore(ctx)
             var ok = false
+            var permanentFailure = false
             var result: String
             try {
                 val url = store.webhookUrl() ?: throw IllegalStateException("no url")
@@ -370,7 +404,13 @@ object HaSender {
                 try { conn.inputStream?.close() } catch (_: Exception) {}
                 conn.disconnect()
                 ok = code in 200..299
-                result = if (ok) "נשלח בהצלחה (HTTP $code)" else "השרת החזיר HTTP $code"
+                permanentFailure = !ok && HaLogic.isPermanentHttpFailure(code)
+                result = when {
+                    ok -> "נשלח בהצלחה (HTTP $code)"
+                    permanentFailure ->
+                        "הכתובת נדחתה על ידי Home Assistant (HTTP $code) — בדוק את כתובת ה־webhook"
+                    else -> "השרת החזיר HTTP $code"
+                }
             } catch (e: Exception) {
                 // Exception messages can contain the URL — record only the type.
                 result = "שגיאת רשת (${e.javaClass.simpleName}) — הערך נשמר ויישלח כשחוזרת רשת"
@@ -395,6 +435,16 @@ object HaSender {
                     }
                 } else if (isTest) {
                     // Test failure queues nothing.
+                } else if (permanentFailure) {
+                    // v1.6.5: a rejected webhook address will never
+                    // accept this payload — do not queue it, and drop
+                    // the same payload if it was already queued. A
+                    // newer queued value stays; it will fail the same
+                    // way on its own attempt and clear itself then.
+                    if (store.pendingPayload == payload) {
+                        store.pendingPayload = null
+                        store.pendingAttempts = 0
+                    }
                 } else {
                     store.pendingAttempts = store.pendingAttempts + 1
                     // Never overwrite a newer queued value with this older
