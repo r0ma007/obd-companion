@@ -533,10 +533,12 @@ class ParkingTab(private val activity: AppCompatActivity) : SensorEventListener,
         }
         // v1.6.2: a full map redraw at 20 Hz is heavy; redraw at most
         // every 100 ms and only when the heading actually moved.
+        // v1.7.1: 2-degree dead band (was 0.5) so compass noise does
+        // not tremble the whole rotating map.
         val now = System.currentTimeMillis()
         val h = smoothedHeading
         val moved = h == null || lastDrawnHeading == null ||
-            UiLogic.headingDeltaDeg(lastDrawnHeading!!, h) >= 0.5
+            UiLogic.headingDeltaDeg(lastDrawnHeading!!, h) >= 2.0
         if (moved && now - lastMapDrawMs >= 100) {
             lastMapDrawMs = now; lastDrawnHeading = h
             if (navMode) centerNavMap()

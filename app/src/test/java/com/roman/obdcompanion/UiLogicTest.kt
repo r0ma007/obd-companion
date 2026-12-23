@@ -47,15 +47,19 @@ class UiLogicTest {
     @Test fun headingSmoothingTimedWrapsAndSettles() {
         // 350 -> 10 crosses 0 the short way, never swings via 180.
         var h: Double? = 350.0
-        repeat(20) { h = UiLogic.smoothHeadingTimed(h, 10.0, 50) }
+        repeat(60) { h = UiLogic.smoothHeadingTimed(h, 10.0, 50) }
         assertEquals(10.0, h!!, 2.0)
-        // A 90-degree turn settles within ~1 s at 20 samples/s...
+        // v1.7.1 fixed tau=700 ms (simple over precise): a 90-degree
+        // turn is deliberately not settled after 1 s...
         h = 0.0
         repeat(20) { h = UiLogic.smoothHeadingTimed(h, 90.0, 50) }
+        assertTrue(h!! in 60.0..75.0)
+        // ...but settles within ~3 s at 20 samples/s...
+        repeat(40) { h = UiLogic.smoothHeadingTimed(h, 90.0, 50) }
         assertEquals(90.0, h!!, 2.0)
         // ...and at the same wall-clock rate with fewer, larger steps.
         h = 0.0
-        repeat(4) { h = UiLogic.smoothHeadingTimed(h, 90.0, 250) }
+        repeat(12) { h = UiLogic.smoothHeadingTimed(h, 90.0, 250) }
         assertEquals(90.0, h!!, 2.0)
         // Dead band: tiny compass jitter while standing does not move it.
         assertEquals(45.0, UiLogic.smoothHeadingTimed(45.0, 46.0, 50), 0.001)

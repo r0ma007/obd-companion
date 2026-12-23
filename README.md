@@ -50,11 +50,10 @@ Action `"com.roman.obdcompanion.START_BACKGROUND"` (מירכאות במצב fx),
 (helper + אוטומציית webhook עם YAML) ב־[HOME-ASSISTANT-PLAN.md](HOME-ASSISTANT-PLAN.md).
 
 ## בנייה
-גרסה נוכחית: 1.7.0 (`versionCode 17`, 2026-12-23) — חבילת
-חניה: לכידה בכיבוי מנוע (זמנית עד אישור, הגנת start-stop),
-מיצוע דגימות GPS, סינון קפיצות מיקום ותצוגת ניווט עם
-״אני״ בתחתית המפה וחץ קצה־מסך.
-קודם: 1.6.5 תיקוני סקירת קוד חיצונית, 1.6.4 סיכום לוג,
+גרסה נוכחית: 1.7.1 (`versionCode 18`, 2026-12-23) — סיבוב
+מפת ניווט חלק: החלקת כיוון קבועה tau=700ms + אזור מת 2°.
+קודם: 1.7.0 חבילת חניה (לכידה בכיבוי מנוע, מיצוע GPS,
+תצוגת ניווט), 1.6.5 תיקוני סקירת קוד חיצונית, 1.6.4 סיכום לוג,
 1.6.3 תיקונים וסקירת קוד,
 1.6.2 תיקון קריסת חניה,
 1.6.1 מסך חניה ומספר גרסה, 1.6 פישוט תדלוק, 1.5.1 פישוט
@@ -63,7 +62,7 @@ Kotlin + Views/AppCompat + osmdroid, minSdk 26, targetSdk 36.
 חתום במפתח הקבוע המשותף (מחוץ ל־zip) כדי שעדכונים יותקנו במקום.
 בדיקות יחידה: ElmParsing/FuelFilter/HomeAssistant/Review132/Parking/
 Refuel/UiLogic/LogSummary/Transport (JUnit 4; 94 בדיקות עברו
-בהרצה ישירה ב־1.7.0, executor של Gradle קורס בסביבה).
+בהרצה ישירה ב־1.7.1, executor של Gradle קורס בסביבה).
 הערה לריפו: `gradle/wrapper/gradle-wrapper.jar` הבינארי לא מועלה
 ל־GitHub דרך החיבור (קבצי טקסט בלבד); משחזרים אותו עם
 `gradle wrapper` בגרסת Gradle שב־`gradle-wrapper.properties`,

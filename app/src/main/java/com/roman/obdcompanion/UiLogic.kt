@@ -97,13 +97,17 @@ object UiLogic {
      * elapsed time between samples, so the settle time is the same
      * at any sample rate. The old fixed alpha=0.25 applied once per
      * second took ~8 s to settle a 90-degree turn ("rotates
-     * slowly", 2026-12-21); with tau=250 ms a 90-degree turn is
-     * within ~2 degrees after one second, and a 1.5-degree dead
-     * band stops jitter while standing still. Shortest way round,
+     * slowly", 2026-12-21). Tau was 250 ms until v1.7.1, when
+     * Roman reported the navigation map rotation still trembling
+     * and asked for simple over precise: fixed tau=700 ms, no
+     * adaptivity, so a sharp turn catches up in about two
+     * seconds and compass noise mostly never reaches the map.
+     * A 1.5-degree dead band stops jitter while standing still.
+     * Shortest way round,
      * so 350 -> 10 crosses 0, not 180.
      */
     fun smoothHeadingTimed(current: Double?, target: Double, dtMs: Long,
-                           tauMs: Double = 250.0): Double {
+                           tauMs: Double = 700.0): Double {
         val t = (target % 360 + 360) % 360
         if (current == null) return t
         var diff = (t - current) % 360.0
