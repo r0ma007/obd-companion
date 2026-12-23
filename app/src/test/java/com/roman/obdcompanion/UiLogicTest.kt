@@ -82,6 +82,39 @@ class UiLogicTest {
         assertEquals(180.0, UiLogic.headingDeltaDeg(0.0, 180.0), 0.001)
     }
 
+    @Test fun displayPointSmoothing() {
+        val lat = 32.08; val lon = 34.78
+        val mLat = 1.0 / 111_320.0 // one metre north, in degrees
+        // First fix seeds the display exactly.
+        assertEquals(lat to lon, UiLogic.smoothDisplayPoint(null, null, lat, lon, 1000))
+        // Sub-metre GPS noise does not move the display at all.
+        assertEquals(lat to lon,
+            UiLogic.smoothDisplayPoint(lat, lon, lat + 0.5 * mLat, lon, 1000))
+        // A 2 m noise step moves it only part-way, never the full jump.
+        val stepped = UiLogic.smoothDisplayPoint(lat, lon, lat + 2 * mLat, lon, 1000)
+        val movedM = (stepped.first - lat) / mLat
+        assertTrue(movedM in 0.5..1.5)
+        // No elapsed time, no movement.
+        assertEquals(lat to lon,
+            UiLogic.smoothDisplayPoint(lat, lon, lat + 10 * mLat, lon, 0))
+        // Steady walking (1.4 m/s, 1 fix/s) is followed with a lag
+        // of only a few metres, not left behind.
+        var dLat = lat; var dLon = lon; var tLat = lat
+        repeat(20) {
+            tLat += 1.4 * mLat
+            val p = UiLogic.smoothDisplayPoint(dLat, dLon, tLat, lon, 1000)
+            dLat = p.first; dLon = p.second
+        }
+        val lagM = (tLat - dLat) / mLat
+        assertTrue(lagM in 0.0..4.0)
+        // Standing still after walking, the display settles on target.
+        repeat(10) {
+            val p = UiLogic.smoothDisplayPoint(dLat, dLon, tLat, lon, 1000)
+            dLat = p.first; dLon = p.second
+        }
+        assertEquals(tLat, dLat, 1.5 * mLat)
+    }
+
     @Test fun bannerPriority() {
         assertEquals(UiLogic.Banner.CODES, UiLogic.banner(1, false, 5.0, true, true))
         assertEquals(UiLogic.Banner.LOW_FUEL, UiLogic.banner(0, false, 10.0, true, true))

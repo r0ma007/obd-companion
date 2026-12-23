@@ -119,6 +119,32 @@ object UiLogic {
         return ((current + diff * alpha) % 360 + 360) % 360
     }
 
+    /**
+     * Displayed "me" point smoothing (v1.7.2): the point that draws
+     * the marker and anchors the navigation map chases each accepted
+     * fix instead of jumping to it. GPS noise of a metre or two at
+     * parking zoom is many pixels, and recentering on every sample
+     * shook the whole rotating map (Roman, 1.7.1). Simple fixed
+     * time-based EMA, no adaptivity: a sub-metre change does not
+     * move the display at all, larger changes move only part-way
+     * per sample, and steady walking is followed with a lag of a
+     * couple of metres. Distance/bearing to the car still use the
+     * raw fix, so they stay exact.
+     */
+    fun smoothDisplayPoint(currentLat: Double?, currentLon: Double?,
+                           targetLat: Double, targetLon: Double,
+                           dtMs: Long, tauMs: Double = 1500.0): Pair<Double, Double> {
+        if (currentLat == null || currentLon == null) return targetLat to targetLon
+        val dLatM = (targetLat - currentLat) * 111_320.0
+        val dLonM = (targetLon - currentLon) * 111_320.0 *
+            cos(Math.toRadians(currentLat))
+        if (kotlin.math.hypot(dLatM, dLonM) <= 1.0) return currentLat to currentLon
+        val dt = dtMs.coerceIn(0L, 5000L).toDouble()
+        val alpha = 1.0 - exp(-dt / tauMs)
+        return (currentLat + (targetLat - currentLat) * alpha) to
+            (currentLon + (targetLon - currentLon) * alpha)
+    }
+
     /** Finite, in-range coordinates only (v1.6.2 parking crash guard). */
     fun validLatLon(lat: Double, lon: Double): Boolean =
         lat.isFinite() && lon.isFinite() && lat in -85.0..85.0 && lon in -180.0..180.0

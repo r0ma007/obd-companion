@@ -102,6 +102,11 @@ class ParkingTab(private val activity: AppCompatActivity) : SensorEventListener,
     private lateinit var map: MapView
     private var selectedId: Long? = null
     private var currentLoc: Location? = null
+    // v1.7.2: smoothed displayed "me" point (marker/cone/line/nav
+    // anchor); currentLoc stays the raw accepted fix for distance.
+    private var displayLat: Double? = null
+    private var displayLon: Double? = null
+    private var lastDisplayAtMs = 0L
     private var headingDeg: Double? = null
     private var visible = false
     private var lastHistorySignature = ""
@@ -409,6 +414,7 @@ class ParkingTab(private val activity: AppCompatActivity) : SensorEventListener,
         if (!visible || !built) return
         visible = false
         currentLoc = null
+        displayLat = null; displayLon = null; lastDisplayAtMs = 0L
         pendingOutlier = null
         lastHeadingAtMs = 0L
         handler.removeCallbacks(tick)
@@ -479,7 +485,15 @@ class ParkingTab(private val activity: AppCompatActivity) : SensorEventListener,
                 if (it.hasAccuracy()) it.accuracy else 999f, it.time, it.provider ?: "")
         }
         when (ParkingLogic.acceptMeFix(cur, cand, pendingOutlier, System.currentTimeMillis())) {
-            ParkingLogic.MeDecision.ACCEPT -> { currentLoc = loc; pendingOutlier = null }
+            ParkingLogic.MeDecision.ACCEPT -> {
+                currentLoc = loc; pendingOutlier = null
+                val nowMs = System.currentTimeMillis()
+                val dt = if (lastDisplayAtMs > 0) nowMs - lastDisplayAtMs else 1000L
+                lastDisplayAtMs = nowMs
+                val smoothed = UiLogic.smoothDisplayPoint(
+                    displayLat, displayLon, loc.latitude, loc.longitude, dt)
+                displayLat = smoothed.first; displayLon = smoothed.second
+            }
             ParkingLogic.MeDecision.HOLD_OUTLIER -> { pendingOutlier = cand; return }
             ParkingLogic.MeDecision.REJECT -> return
         }
@@ -522,7 +536,7 @@ class ParkingTab(private val activity: AppCompatActivity) : SensorEventListener,
         val cur = currentLoc
         if (cur != null && smoothedHeading != null && ::conePoly.isInitialized &&
             UiLogic.validLatLon(cur.latitude, cur.longitude)) {
-            conePoly.points = conePoints(GeoPoint(cur.latitude, cur.longitude), smoothedHeading!!)
+            conePoly.points = conePoints(displayPoint() ?: GeoPoint(cur.latitude, cur.longitude), smoothedHeading!!)
             setOverlay(conePoly, true)
         } else if (::conePoly.isInitialized) setOverlay(conePoly, false)
         val bearing = lastBearingDeg; val dist = lastDistM
@@ -534,17 +548,26 @@ class ParkingTab(private val activity: AppCompatActivity) : SensorEventListener,
         // v1.6.2: a full map redraw at 20 Hz is heavy; redraw at most
         // every 100 ms and only when the heading actually moved.
         // v1.7.1: 2-degree dead band (was 0.5) so compass noise does
-        // not tremble the whole rotating map.
+        // not tremble the whole rotating map; v1.7.2: 3 degrees,
+        // still jumpy while rotating (Roman).
         val now = System.currentTimeMillis()
         val h = smoothedHeading
         val moved = h == null || lastDrawnHeading == null ||
-            UiLogic.headingDeltaDeg(lastDrawnHeading!!, h) >= 2.0
+            UiLogic.headingDeltaDeg(lastDrawnHeading!!, h) >= 3.0
         if (moved && now - lastMapDrawMs >= 100) {
             lastMapDrawMs = now; lastDrawnHeading = h
             if (navMode) centerNavMap()
             updateEdgeArrow()
             map.invalidate()
         }
+    }
+
+    /** Smoothed displayed point, falling back to the raw fix. */
+    private fun displayPoint(): GeoPoint? {
+        val lat = displayLat; val lon = displayLon
+        if (lat != null && lon != null && UiLogic.validLatLon(lat, lon))
+            return GeoPoint(lat, lon)
+        return currentLoc?.let { GeoPoint(it.latitude, it.longitude) }
     }
 
     /**
@@ -555,20 +578,21 @@ class ParkingTab(private val activity: AppCompatActivity) : SensorEventListener,
      */
     private fun centerNavMap() {
         val cur = currentLoc ?: return
+        val anchor = displayPoint() ?: return
         if (!navMode || map.width <= 0 || map.height <= 0) return
         if (!UiLogic.validLatLon(cur.latitude, cur.longitude)) return
         try {
             val dist = lastDistM ?: 0.0
-            val zoom = ParkingLogic.navZoom(dist, map.height, cur.latitude)
+            val zoom = ParkingLogic.navZoom(dist, map.height, anchor.latitude)
             if (kotlin.math.abs(map.zoomLevelDouble - zoom) >= 0.5)
                 map.controller.setZoom(zoom)
             val heading = smoothedHeading ?: 0.0
             val offsetM = ParkingLogic.navCenterOffsetM(
-                map.height, cur.latitude, map.zoomLevelDouble)
+                map.height, anchor.latitude, map.zoomLevelDouble)
             val rad = Math.toRadians(heading)
-            val centerLat = cur.latitude + offsetM * cos(rad) / 111_320.0
-            val centerLon = cur.longitude + offsetM * sin(rad) /
-                (111_320.0 * cos(Math.toRadians(cur.latitude)))
+            val centerLat = anchor.latitude + offsetM * cos(rad) / 111_320.0
+            val centerLon = anchor.longitude + offsetM * sin(rad) /
+                (111_320.0 * cos(Math.toRadians(anchor.latitude)))
             if (UiLogic.validLatLon(centerLat, centerLon))
                 map.controller.setCenter(GeoPoint(centerLat, centerLon))
         } catch (e: Exception) {
@@ -870,7 +894,7 @@ class ParkingTab(private val activity: AppCompatActivity) : SensorEventListener,
                 setOverlay(accuracyPoly, true)
             } else setOverlay(accuracyPoly, false)
             if (cur != null) {
-                val curPoint = GeoPoint(cur.latitude, cur.longitude)
+                val curPoint = displayPoint() ?: GeoPoint(cur.latitude, cur.longitude)
                 meMarker.position = curPoint; setOverlay(meMarker, true)
                 linePoly.setPoints(listOf(curPoint, parkPoint)); setOverlay(linePoly, true)
                 val dist = ParkingLogic.haversineM(cur.latitude, cur.longitude, rec.lat!!, rec.lon!!)
@@ -924,7 +948,7 @@ class ParkingTab(private val activity: AppCompatActivity) : SensorEventListener,
             setOverlay(carMarker, false); setOverlay(accuracyPoly, false)
             setOverlay(linePoly, false)
             if (cur != null && UiLogic.validLatLon(cur.latitude, cur.longitude)) {
-                meMarker.position = GeoPoint(cur.latitude, cur.longitude)
+                meMarker.position = displayPoint() ?: GeoPoint(cur.latitude, cur.longitude)
                 setOverlay(meMarker, true)
             } else { setOverlay(meMarker, false); setOverlay(conePoly, false) }
             map.invalidate()
