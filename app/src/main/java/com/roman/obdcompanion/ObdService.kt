@@ -83,6 +83,9 @@ class ObdService : Service() {
     @Volatile private var droveThisConnection = false
     @Volatile private var parkingCapturedThisConnection = false
     @Volatile private var pendingParkingSinceMs = 0L
+    // Engine-off parking trigger (v1.7.0): provisional capture at
+    // switch-off, confirmed only if the engine stays off.
+    private val engineOff = EngineOffDetector()
     @Volatile private var lastClusterFuelAtMs = 0L
     @Volatile private var lastOdoAtMs = 0L
     @Volatile private var lastSpeedAtMs = 0L
@@ -191,6 +194,7 @@ class ObdService : Service() {
                         wasConnectedThisSession = false
                         droveThisConnection = false; parkingCapturedThisConnection = false
                         pendingParkingSinceMs = 0L; HaSender.carConnected = false
+                        engineOff.reset()
                         lastOdoKm = null; lastSpeedKmh = null
                         lastClusterFuelAtMs = 0L; lastHaCheckMs = 0L; haSentThisConnection = false
                         requestClearCodes = false; requestDtcRefresh = false
@@ -295,7 +299,8 @@ class ObdService : Service() {
             // (v1.4). Disconnect already captured? Dedupe merges it.
             var deferStopForCapture = false
             if (!demoMode && !parkingCapturedThisConnection &&
-                ((wasConnectedThisSession && LiveState.connected &&
+                (ParkingManager.hasProvisional ||
+                (wasConnectedThisSession && LiveState.connected &&
                     (reason == "user" || reason == "external") &&
                     (LiveState.speedKmh ?: 0.0) <= 10.0) ||
                  // Auto-stop after a drive whose disconnect was at speed
@@ -432,7 +437,16 @@ class ObdService : Service() {
             // even when the speed reading is stale (car slept at home,
             // watchdog ended polling) or the socket died silently.
             // Only a fresh speed above standstill defers to auto-stop.
-            if (!demoMode && !parkingCapturedThisConnection) {
+            if (!demoMode && !parkingCapturedThisConnection && ParkingManager.hasProvisional) {
+                // Disconnect confirms the engine-off candidate; its
+                // fixes were collected in the car at switch-off.
+                ParkingManager.confirmProvisional(this)
+                engineOff.clearCandidate()
+                parkingCapturedThisConnection = true
+                droveThisConnection = false
+                wasConnectedThisSession = false
+                LiveState.addLog("Parking captured at engine-off (confirmed by disconnect)")
+            } else if (!demoMode && !parkingCapturedThisConnection) {
                 val freshSpeed = System.currentTimeMillis() - lastSpeedAtMs < 60_000L
                 when (ParkingLogic.captureDecision(droveThisConnection, freshSpeed, speedAtDisconnect)) {
                     ParkingLogic.CaptureDecision.CAPTURE -> {
@@ -452,6 +466,7 @@ class ObdService : Service() {
                     }
                 }
             }
+            engineOff.reset()
             try { t.close() } catch (_: Exception) {}
             if (!isCurrent(gen)) break
             setStatus("החיבור נותק — מנסה להתחבר שוב")
@@ -531,6 +546,36 @@ class ObdService : Service() {
         summarySpeedMin = speed; summarySpeedMax = speed
     }
 
+    /** Engine-off candidate lifecycle (v1.7.0, see EngineOffDetector). */
+    private fun handleEngineOff(event: EngineOffDetector.Event) {
+        when (event) {
+            EngineOffDetector.Event.CANDIDATE -> {
+                val since = engineOff.candidateSinceMs
+                if (ParkingManager.startProvisional(this, since))
+                    LiveState.addLog("Engine off at standstill — provisional parking capture")
+                else
+                    LiveState.addLog("Engine off at standstill — provisional capture not started")
+            }
+            EngineOffDetector.Event.CANCELLED -> {
+                ParkingManager.cancelProvisional(this, "engine restarted or driving")
+                LiveState.addLog("Engine-off candidate cancelled (start-stop / driving)")
+            }
+            EngineOffDetector.Event.CONFIRMED -> {
+                if (ParkingManager.hasProvisional) {
+                    ParkingManager.confirmProvisional(this)
+                    parkingCapturedThisConnection = true
+                    droveThisConnection = false
+                    LiveState.addLog("Parking captured at engine-off (confirmed, engine stayed off)")
+                } else {
+                    // Provisional never started (no permission / auto
+                    // off): leave disconnect/stop fallback in charge.
+                    LiveState.addLog("Engine-off confirmed but no provisional capture to save")
+                }
+            }
+            EngineOffDetector.Event.NONE -> {}
+        }
+    }
+
     private fun pollLoop(elm: Elm, supported: Set<Int>, gen: Int) {
         activeElm = elm
         var cycle = 0
@@ -555,11 +600,18 @@ class ObdService : Service() {
                 }
                 if (requestDtcRefresh) { requestDtcRefresh = false; refreshDtcs(elm) }
 
+                var cycleSpeed: Double? = null
+                var cycleRpm: Double? = null
                 if (0x0D in supported || supported.isEmpty()) elm.pid(0x0D)?.let {
-                    if (it.isNotEmpty()) { LiveState.speedKmh = it[0].toDouble(); lastSpeedAtMs = System.currentTimeMillis(); if (it[0] > 10) droveThisConnection = true; markGood() }
+                    if (it.isNotEmpty()) { cycleSpeed = it[0].toDouble(); LiveState.speedKmh = cycleSpeed; lastSpeedAtMs = System.currentTimeMillis(); if (it[0] > 10) { droveThisConnection = true; parkingCapturedThisConnection = false }; markGood() }
                 }
                 if (0x0C in supported) elm.pid(0x0C)?.let {
-                    if (it.size >= 2) { LiveState.rpm = (it[0] * 256 + it[1]) / 4.0; markGood() }
+                    if (it.size >= 2) { cycleRpm = (it[0] * 256 + it[1]) / 4.0; LiveState.rpm = cycleRpm; markGood() }
+                }
+                if (!demoMode && !parkingCapturedThisConnection) {
+                    handleEngineOff(engineOff.onReading(
+                        cycleRpm, cycleSpeed, droveThisConnection,
+                        System.currentTimeMillis()))
                 }
                 if (0x5E in supported) elm.pid(0x5E)?.let { if (it.size >= 2) { LiveState.fuelRateLh = (it[0] * 256 + it[1]) / 20.0; lastFuelRateAtMs = System.currentTimeMillis(); markGood() } }
                 if (0x10 in supported) elm.pid(0x10)?.let { if (it.size >= 2) { LiveState.mafGs = (it[0] * 256 + it[1]) / 100.0; lastMafAtMs = System.currentTimeMillis(); markGood() } }

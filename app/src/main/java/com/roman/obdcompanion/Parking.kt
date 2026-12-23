@@ -30,9 +30,10 @@ import kotlin.math.sqrt
 
 /**
  * Parking tab (v1.4, see PARKING-PLAN.md). Location is captured only
- * at the moment parking starts — adapter disconnect / manual stop /
- * "חניתי פה" button — never sampled during a drive. Records live only
- * on the phone: not in the diagnostics log, not sent to Home Assistant.
+ * at the moment parking starts — engine off (v1.7.0, provisional until
+ * confirmed), adapter disconnect / manual stop / "חניתי פה" button —
+ * never sampled during a drive. Records live only on the phone: not
+ * in the diagnostics log, not sent to Home Assistant.
  */
 
 enum class PaidState { FREE, PAID, UNKNOWN }
@@ -54,13 +55,32 @@ data class ParkingRecord(
     fun elapsedMs(nowMs: Long) = maxOf(0L, (endedAtMs ?: nowMs) - startedAtMs)
 }
 
-data class Fix(val lat: Double, val lon: Double, val accuracyM: Float, val atMs: Long)
+data class Fix(val lat: Double, val lon: Double, val accuracyM: Float, val atMs: Long,
+               val provider: String = "") {
+    val isGps get() = provider == LocationManager.GPS_PROVIDER
+}
 
 /** Pure logic, unit-tested in ParkingTest. */
 object ParkingLogic {
     const val GOOD_ACCURACY_M = 20f
-    const val SEARCH_WINDOW_MS = 120_000L
+    /** v1.7.0: short bounded window; fixes are averaged, not single. */
+    const val SEARCH_WINDOW_MS = 45_000L
     const val MANUAL_WINDOW_MS = 30_000L
+    /** Engine-off capture collects fixes for this long, in the car. */
+    const val ENGINE_OFF_WINDOW_MS = 30_000L
+    /**
+     * v1.7.0 start-stop guard: an engine-off capture is provisional
+     * for this long. Fixes are collected immediately (phone still in
+     * the car) but no record is saved until the engine stays off /
+     * the ECU stays silent for the whole delay, or a disconnect/stop
+     * confirms it sooner. Engine restart or driving cancels it, so a
+     * traffic-light start-stop stop never becomes a parking.
+     */
+    const val ENGINE_OFF_CONFIRM_MS = 45_000L
+    /** Early finish: this many consistent GPS fixes at this accuracy. */
+    const val EARLY_FIX_COUNT = 3
+    const val EARLY_ACCURACY_M = 10f
+    const val EARLY_SPREAD_M = 15.0
     const val DEDUPE_RADIUS_M = 100.0
     const val DEDUPE_WINDOW_MS = 30 * 60_000L
     const val MAX_HISTORY = 50
@@ -153,6 +173,150 @@ object ParkingLogic {
         return if (candidate.accuracyM < current.accuracyM) candidate else current
     }
 
+    /**
+     * v1.7.0 capture quality: average the good fixes instead of
+     * keeping one noisy sample. GPS wins outright — network fixes are
+     * used only when no GPS fix arrived in the window. Outliers far
+     * from the median are trimmed, the rest are weighted by
+     * 1/accuracy^2. Estimated accuracy combines the samples' accuracy
+     * with their spread, never claiming better than 3 m.
+     */
+    fun aggregateFixes(fixes: List<Fix>): Fix? {
+        if (fixes.isEmpty()) return null
+        val gps = fixes.filter { it.isGps }
+        var pool = if (gps.isNotEmpty()) gps else fixes
+        val decent = pool.filter { it.accuracyM <= 50f }
+        if (decent.isNotEmpty()) pool = decent
+        val medLat = median(pool.map { it.lat }); val medLon = median(pool.map { it.lon })
+        val trimmed = pool.filter {
+            haversineM(medLat, medLon, it.lat, it.lon) <= maxOf(25.0, 2.0 * it.accuracyM)
+        }.ifEmpty { pool }
+        var wSum = 0.0; var latSum = 0.0; var lonSum = 0.0
+        for (f in trimmed) {
+            val w = 1.0 / (f.accuracyM.toDouble().coerceAtLeast(3.0).let { it * it })
+            wSum += w; latSum += f.lat * w; lonSum += f.lon * w
+        }
+        val lat = latSum / wSum; val lon = lonSum / wSum
+        val medAcc = median(trimmed.map { it.accuracyM.toDouble() })
+        val spread = trimmed.maxOf { haversineM(lat, lon, it.lat, it.lon) }
+        val est = maxOf(3.0, medAcc / sqrt(trimmed.size.toDouble()), spread / 2.0)
+            .coerceAtMost(trimmed.minOf { it.accuracyM }.toDouble().coerceAtLeast(3.0))
+        return Fix(lat, lon, est.toFloat(), trimmed.maxOf { it.atMs },
+            if (gps.isNotEmpty()) LocationManager.GPS_PROVIDER else trimmed.first().provider)
+    }
+
+    private fun median(values: List<Double>): Double {
+        val s = values.sorted()
+        return if (s.size % 2 == 1) s[s.size / 2] else (s[s.size / 2 - 1] + s[s.size / 2]) / 2.0
+    }
+
+    /** Early finish check: enough consistent, accurate GPS fixes. */
+    fun consistentGoodFixes(fixes: List<Fix>): Boolean {
+        val good = fixes.filter { it.isGps && it.accuracyM <= EARLY_ACCURACY_M }
+        if (good.size < EARLY_FIX_COUNT) return false
+        val agg = aggregateFixes(good) ?: return false
+        return good.all { haversineM(agg.lat, agg.lon, it.lat, it.lon) <= EARLY_SPREAD_M }
+    }
+
+    /**
+     * Reject a capture sample that jumps implausibly from the fixes
+     * already collected while parked (stationary phone). A lone far
+     * sample is noise; the aggregate trim is the second line.
+     */
+    fun isCaptureOutlier(collected: List<Fix>, candidate: Fix): Boolean {
+        val gps = collected.filter { it.isGps }
+        val pool = if (candidate.isGps && gps.isNotEmpty()) gps else collected
+        if (pool.size < 2) return false
+        val agg = aggregateFixes(pool) ?: return false
+        val jump = haversineM(agg.lat, agg.lon, candidate.lat, candidate.lon)
+        return jump > maxOf(60.0, agg.accuracyM + candidate.accuracyM + 30.0)
+    }
+
+    enum class MeDecision { ACCEPT, REJECT, HOLD_OUTLIER }
+
+    /**
+     * v1.7.0 "אני" jump filter for the parking tab. The tab listens
+     * to GPS and network; a coarse network fix used to teleport the
+     * marker for a fraction of a second. Rules: stale fixes and
+     * network fixes while GPS is fresh are rejected, very coarse
+     * fixes lose to a better current one, and a jump faster than
+     * walking is held — accepted only if the next fix lands near
+     * the held one (a real correction, not a glitch).
+     */
+    fun acceptMeFix(current: Fix?, candidate: Fix, pendingOutlier: Fix?,
+                    nowMs: Long): MeDecision {
+        if (nowMs - candidate.atMs > 30_000L) return MeDecision.REJECT
+        if (current == null) return if (candidate.accuracyM <= 100f)
+            MeDecision.ACCEPT else MeDecision.REJECT
+        if (candidate.atMs <= current.atMs) return MeDecision.REJECT
+        if (!candidate.isGps && current.isGps && nowMs - current.atMs < 10_000L)
+            return MeDecision.REJECT
+        if (candidate.accuracyM > 75f && current.accuracyM < candidate.accuracyM)
+            return MeDecision.REJECT
+        val dtSec = (candidate.atMs - current.atMs) / 1000.0
+        val jump = haversineM(current.lat, current.lon, candidate.lat, candidate.lon)
+        val plausible = maxOf(30.0, dtSec * 4.0 + current.accuracyM + candidate.accuracyM)
+        if (jump <= plausible) return MeDecision.ACCEPT
+        if (pendingOutlier != null &&
+            haversineM(pendingOutlier.lat, pendingOutlier.lon, candidate.lat, candidate.lon) <= 30.0)
+            return MeDecision.ACCEPT
+        return MeDecision.HOLD_OUTLIER
+    }
+
+    // ---- navigation view math (v1.7.0) ----
+    /** "אני" anchor: bottom-center of the map, this fraction down. */
+    const val NAV_ANCHOR_Y_FRAC = 0.75
+    const val NAV_MIN_ZOOM = 14.0
+    const val NAV_MAX_ZOOM = 19.0
+
+    fun metersPerPixel(lat: Double, zoom: Double): Double =
+        156543.03392 * cos(Math.toRadians(lat)) / Math.pow(2.0, zoom)
+
+    /**
+     * Zoom that keeps the car on screen from the bottom anchor,
+     * clamped: beyond the clamp the edge arrow takes over. Bucketed
+     * to half steps so the map does not breathe on every fix.
+     */
+    fun navZoom(distanceM: Double, mapHeightPx: Int, lat: Double): Double {
+        if (mapHeightPx <= 0) return 17.0
+        val usablePx = mapHeightPx * NAV_ANCHOR_Y_FRAC * 0.9
+        val needMpp = (distanceM / usablePx).coerceAtLeast(0.05)
+        val zoom = kotlin.math.log2(156543.03392 * cos(Math.toRadians(lat)) / needMpp)
+        val bucketed = Math.round(zoom * 2.0) / 2.0
+        return bucketed.coerceIn(NAV_MIN_ZOOM, NAV_MAX_ZOOM)
+    }
+
+    /** Map center must sit this far ahead of "אני" along the heading. */
+    fun navCenterOffsetM(mapHeightPx: Int, lat: Double, zoom: Double): Double =
+        (NAV_ANCHOR_Y_FRAC - 0.5) * mapHeightPx * metersPerPixel(lat, zoom)
+
+    data class EdgeArrow(val xPx: Double, val yPx: Double,
+                         val offScreen: Boolean, val behind: Boolean)
+
+    /**
+     * Where the car falls on screen in navigation view (me anchored
+     * bottom-center, heading up), clamped to the map edge with an
+     * inset when off screen. [relativeBearingDeg] is bearing-to-car
+     * minus heading: 0 ahead (top), ±180 behind (bottom).
+     */
+    fun edgeArrow(relativeBearingDeg: Double, distanceM: Double,
+                  mapWidthPx: Int, mapHeightPx: Int, lat: Double, zoom: Double,
+                  insetPx: Double): EdgeArrow {
+        val rel = Math.toRadians(((relativeBearingDeg % 360.0) + 360.0) % 360.0)
+        val mpp = metersPerPixel(lat, zoom)
+        val anchorX = mapWidthPx / 2.0
+        val anchorY = mapHeightPx * NAV_ANCHOR_Y_FRAC
+        val x = anchorX + sin(rel) * distanceM / mpp
+        val y = anchorY - cos(rel) * distanceM / mpp
+        val off = x < insetPx || x > mapWidthPx - insetPx ||
+            y < insetPx || y > mapHeightPx - insetPx
+        val relDeg = ((relativeBearingDeg % 360.0) + 360.0) % 360.0
+        return EdgeArrow(
+            x.coerceIn(insetPx, mapWidthPx - insetPx),
+            y.coerceIn(insetPx, mapHeightPx - insetPx),
+            off, relDeg in 135.0..225.0)
+    }
+
     enum class CaptureDecision { CAPTURE, PENDING, NONE }
 
     /**
@@ -180,6 +344,101 @@ object ParkingLogic {
         if (lat == null || lon == null || active.lat == null || active.lon == null) return true
         return haversineM(active.lat!!, active.lon!!, lat, lon) <= DEDUPE_RADIUS_M
     }
+}
+
+/**
+ * Engine-off parking trigger (v1.7.0). Pure state machine fed by the
+ * poll loop; unit-tested in ParkingTest.
+ *
+ * Candidate: engine was running (rpm >= [RUNNING_RPM]), then rpm
+ * reads ~0 twice in a row at standstill, or the ECU goes silent
+ * (rpm NO DATA) right after running at standstill — the Kona sleeps
+ * soon after switch-off. The candidate starts a provisional location
+ * capture immediately, while the phone is still in the car.
+ *
+ * Start-stop guard: the candidate is only confirmed after
+ * [ParkingLogic.ENGINE_OFF_CONFIRM_MS] with the engine still off.
+ * An rpm comeback or driving cancels it, so a traffic-light stop
+ * never saves a parking. Disconnect/stop confirm sooner (handled by
+ * the service, which owns those events).
+ */
+class EngineOffDetector {
+    enum class Event { NONE, CANDIDATE, CANCELLED, CONFIRMED }
+
+    companion object {
+        const val RUNNING_RPM = 400.0
+        const val ZERO_RPM = 50.0
+        const val STANDSTILL_KMH = 1.0
+        const val MOVING_KMH = 3.0
+    }
+
+    private var sawRunning = false
+    private var zeroCount = 0
+    private var firstZeroAtMs = 0L
+    private var silenceCount = 0
+    private var lastSpeedKmh: Double? = null
+    var candidateSinceMs = 0L
+        private set
+    val hasCandidate get() = candidateSinceMs > 0L
+
+    fun reset() {
+        sawRunning = false; zeroCount = 0; silenceCount = 0
+        candidateSinceMs = 0L; lastSpeedKmh = null
+    }
+
+    /**
+     * One poll cycle. [rpm] null = NO DATA / no answer this cycle.
+     * [drove] = the car actually drove this connection; switching
+     * the engine on and off while already parked is not a new parking.
+     */
+    fun onReading(rpm: Double?, speedKmh: Double?, drove: Boolean, nowMs: Long): Event {
+        if (speedKmh != null) lastSpeedKmh = speedKmh
+        val speed = speedKmh ?: lastSpeedKmh
+        if (rpm != null && rpm >= RUNNING_RPM) {
+            sawRunning = true; zeroCount = 0; silenceCount = 0
+            if (hasCandidate) { candidateSinceMs = 0L; return Event.CANCELLED }
+            return Event.NONE
+        }
+        if (speed != null && speed > MOVING_KMH) {
+            zeroCount = 0; silenceCount = 0
+            if (hasCandidate) { candidateSinceMs = 0L; sawRunning = false; return Event.CANCELLED }
+            return Event.NONE
+        }
+        if (!sawRunning || !drove || hasCandidate) return tick(nowMs)
+        val standstill = speed != null && speed <= STANDSTILL_KMH
+        if (!standstill) { zeroCount = 0; silenceCount = 0; return Event.NONE }
+        when {
+            rpm != null && rpm <= ZERO_RPM -> {
+                if (zeroCount == 0) firstZeroAtMs = nowMs
+                zeroCount++; silenceCount = 0
+                if (zeroCount >= 2) {
+                    candidateSinceMs = firstZeroAtMs
+                    return Event.CANDIDATE
+                }
+            }
+            rpm == null -> {
+                silenceCount++
+                if (silenceCount >= 3) {
+                    candidateSinceMs = nowMs
+                    return Event.CANDIDATE
+                }
+            }
+            else -> { zeroCount = 0; silenceCount = 0 }
+        }
+        return Event.NONE
+    }
+
+    /** Confirm a candidate whose engine stayed off long enough. */
+    fun tick(nowMs: Long): Event {
+        if (hasCandidate && nowMs - candidateSinceMs >= ParkingLogic.ENGINE_OFF_CONFIRM_MS) {
+            candidateSinceMs = 0L; sawRunning = false; zeroCount = 0; silenceCount = 0
+            return Event.CONFIRMED
+        }
+        return Event.NONE
+    }
+
+    /** Candidate resolved outside (disconnect/stop confirmed it). */
+    fun clearCandidate() { candidateSinceMs = 0L; sawRunning = false }
 }
 
 /** Local-only parking storage (SharedPreferences + JSON). */
@@ -274,10 +533,39 @@ object ParkingManager {
             PackageManager.PERMISSION_GRANTED
 
     /**
-     * Capture parking location in a search window (auto: up to 2 min,
-     * manual: up to 30 s), stopping early on a good fix. [startedAtMs]
-     * is the disconnect/press time — the timer never loses search time.
-     * Callback (main thread) gets the saved record.
+     * One running capture search (v1.7.0). A normal capture saves its
+     * record immediately and fills in the averaged fix at the end.
+     * A provisional engine-off capture collects fixes at once but
+     * saves nothing until confirmed (engine stayed off, disconnect,
+     * stop) — cancelled instead if the engine restarts (start-stop).
+     */
+    private class CaptureSession(
+        val source: String, val startedAtMs: Long, val provisional: Boolean) {
+        val fixes = mutableListOf<Fix>()
+        val callbacks = mutableListOf<(ParkingRecord) -> Unit>()
+        var recordId: Long? = null
+        var searchDone = false
+        var confirmed = !provisional
+        var cancelled = false
+        var resultFix: Fix? = null
+        lateinit var thread: HandlerThread
+        lateinit var handler: Handler
+        lateinit var listener: LocationListener
+    }
+
+    private var session: CaptureSession? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    val hasProvisional: Boolean get() = synchronized(captureLock) {
+        session?.let { it.provisional && !it.confirmed && !it.cancelled } == true
+    }
+
+    /**
+     * Capture parking location in a short search window, averaging
+     * the good GPS fixes (v1.7.0; network only if no GPS arrived).
+     * [startedAtMs] is the engine-off/disconnect/press time — the
+     * timer never loses search time. Callback (main thread) gets
+     * the saved record.
      *
      * Returns true when a location search is running (started here or
      * merged into one already running) and [onDone] will fire at its
@@ -288,118 +576,269 @@ object ParkingManager {
     fun capture(ctx: Context, source: String, startedAtMs: Long,
                 onDone: ((ParkingRecord) -> Unit)? = null): Boolean {
         val appCtx = ctx.applicationContext
+        // A disconnect/stop/manual capture confirms a pending
+        // engine-off candidate instead of starting a second search:
+        // its fixes were collected in the car and are better.
+        synchronized(captureLock) {
+            val s = session
+            if (s != null && s.provisional && !s.confirmed && !s.cancelled) {
+                onDone?.let { s.callbacks += it }
+                return confirmLocked(appCtx, s)
+            }
+        }
+        return startCapture(appCtx, source, startedAtMs, provisional = false, onDone)
+    }
+
+    /**
+     * Engine-off candidate (v1.7.0): start collecting fixes now,
+     * save only on confirmation. Auto-confirms after
+     * [ParkingLogic.ENGINE_OFF_CONFIRM_MS] unless cancelled first.
+     */
+    fun startProvisional(ctx: Context, startedAtMs: Long): Boolean {
+        val appCtx = ctx.applicationContext
+        if (!ParkingStore(appCtx).autoEnabled) {
+            AppLog.log("Parking capture skipped: auto capture disabled in settings")
+            return false
+        }
+        val started = startCapture(appCtx, "auto", startedAtMs, provisional = true, null)
+        if (started) {
+            val delay = (startedAtMs + ParkingLogic.ENGINE_OFF_CONFIRM_MS -
+                System.currentTimeMillis()).coerceAtLeast(0L)
+            mainHandler.postDelayed({
+                synchronized(captureLock) {
+                    val s = session
+                    if (s != null && s.provisional && !s.confirmed && !s.cancelled &&
+                        s.startedAtMs == startedAtMs) confirmLocked(appCtx, s)
+                }
+            }, delay)
+        }
+        return started
+    }
+
+    /** Engine restarted / driving again: discard the candidate. */
+    fun cancelProvisional(ctx: Context, reason: String) {
+        val s: CaptureSession?
+        synchronized(captureLock) {
+            s = session
+            if (s == null || !s.provisional || s.confirmed || s.cancelled) return
+            s.cancelled = true
+            if (s.searchDone) session = null
+            searching = false
+        }
+        AppLog.log("Engine-off parking candidate cancelled ($reason) — no record saved")
+        val sess = s ?: return
+        if (sess.searchDone) notifySearching(ctx.applicationContext, false)
+        if (!sess.searchDone) {
+            val appCtx = ctx.applicationContext
+            try { sess.handler.post { finishSearch(sess, appCtx) } } catch (_: Exception) {}
+        }
+    }
+
+    /** Disconnect/stop confirms the candidate. Returns search-running. */
+    fun confirmProvisional(ctx: Context): Boolean = synchronized(captureLock) {
+        val s = session
+        if (s == null || !s.provisional || s.confirmed || s.cancelled) false
+        else confirmLocked(ctx.applicationContext, s)
+    }
+
+    /** Caller holds captureLock. Saves the record; fills fix if ready. */
+    private fun confirmLocked(appCtx: Context, s: CaptureSession): Boolean {
+        s.confirmed = true
+        val rec = saveRecord(appCtx, s.source, s.startedAtMs,
+            if (s.searchDone) s.resultFix else null)
+        s.recordId = rec.id
+        AppLog.log("Parking record saved, searching location (source=${s.source}" +
+            (if (s.provisional) ", engine-off confirmed" else "") + ")")
+        if (s.searchDone) {
+            session = null
+            searching = false
+            notifySearching(appCtx, false)
+            if (s.resultFix != null && rec.address == null) geocodeAsync(appCtx, rec)
+            val callbacks = s.callbacks.toList(); s.callbacks.clear()
+            mainHandler.post { callbacks.forEach { it(rec) } }
+            return false
+        }
+        return true
+    }
+
+    private fun startCapture(appCtx: Context, source: String, startedAtMs: Long,
+                             provisional: Boolean,
+                             onDone: ((ParkingRecord) -> Unit)?): Boolean {
         val store = ParkingStore(appCtx)
         if (source == "auto" && !store.autoEnabled) {
             AppLog.log("Parking capture skipped: auto capture disabled in settings"); return false
         }
         if (!hasLocationPermission(appCtx)) {
+            if (provisional) {
+                AppLog.log("Engine-off parking candidate skipped: no location permission")
+                return false
+            }
             // Time-only record: the timer still works, location can be
             // added later with the manual button. Never invent a place.
             val rec = saveRecord(appCtx, source, startedAtMs, null)
             AppLog.log("Parking record saved (time only, no location permission)")
-            onDone?.let { Handler(Looper.getMainLooper()).post { it(rec) } }
+            onDone?.let { mainHandler.post { it(rec) } }
             return false
         }
+        val s = CaptureSession(source, startedAtMs, provisional)
         synchronized(captureLock) {
-            if (searching) {
+            val running = session
+            if (running != null && !running.cancelled && !running.searchDone) {
                 // Manual during auto search: attach, never silently drop.
                 AppLog.log("Parking capture merged into running location search (source=$source)")
-                onDone?.let { pendingCallbacks += it }
+                onDone?.let { running.callbacks += it }
                 return true
             }
+            if (running != null && running.provisional && !running.confirmed &&
+                !running.cancelled) {
+                // Search finished, awaiting confirmation: keep it.
+                onDone?.let { running.callbacks += it }
+                return false
+            }
+            session = s
             searching = true
+            onDone?.let { s.callbacks += it }
         }
-        // Persist a time-only record NOW (review 1.5): if the process
-        // dies during the search, only the location is lost, not the
-        // parking/timer. The fix updates this record in finish().
-        val initial = saveRecord(appCtx, source, startedAtMs, null)
-        AppLog.log("Parking record saved, searching location (source=$source)")
-        notifySearching(appCtx, true)
-        val windowMs = if (source == "manual") ParkingLogic.MANUAL_WINDOW_MS
-                       else ParkingLogic.SEARCH_WINDOW_MS
-        val thread = HandlerThread("parking-location").apply { start() }
-        val handler = Handler(thread.looper)
-        val lm = appCtx.getSystemService(LocationManager::class.java)
-        var best: Fix? = null
-        var finished = false
-        lateinit var listener: LocationListener
-        fun finish() {
-            if (finished) return
-            finished = true
-            try { lm.removeUpdates(listener) } catch (_: Exception) {}
-            thread.quitSafely()
-            val callbacks: List<(ParkingRecord) -> Unit>
+        if (!provisional) {
+            // Persist a time-only record NOW (review 1.5): if the
+            // process dies during the search, only the location is
+            // lost, not the parking/timer.
             synchronized(captureLock) {
-                searching = false
-                callbacks = pendingCallbacks.toList(); pendingCallbacks.clear()
+                val rec = saveRecord(appCtx, source, startedAtMs, null)
+                s.recordId = rec.id
             }
-            notifySearching(appCtx, false)
-            val fix = best ?: lastKnownRecent(appCtx)
-            // Update ONLY the record created at capture start: if the
-            // user ended/deleted it or drove off during the search,
-            // never resurrect an active parking (review 1.6.3).
-            val existing = ParkingStore(appCtx).all().firstOrNull { it.id == initial.id }
-            val rec = when {
-                existing == null -> initial // deleted meanwhile: stay deleted
-                fix == null -> existing
-                else -> {
-                    if (existing.lat == null ||
-                        (existing.accuracyM ?: 999f) > ParkingLogic.GOOD_ACCURACY_M) {
-                        existing.lat = fix.lat; existing.lon = fix.lon
-                        existing.accuracyM = fix.accuracyM; existing.address = null
-                        ParkingStore(appCtx).save(existing)
-                    }
-                    existing
-                }
-            }
-            if (fix != null && existing != null && rec.address == null) geocodeAsync(appCtx, rec)
-            Handler(Looper.getMainLooper()).post {
-                onDone?.invoke(rec); callbacks.forEach { it(rec) }
-            }
+            AppLog.log("Parking record saved, searching location (source=$source)")
+        } else {
+            AppLog.log("Engine-off parking candidate: collecting location, " +
+                "confirming in ${ParkingLogic.ENGINE_OFF_CONFIRM_MS / 1000}s if engine stays off")
         }
-        listener = object : LocationListener {
+        notifySearching(appCtx, true)
+        val windowMs = when {
+            provisional -> ParkingLogic.ENGINE_OFF_WINDOW_MS
+            source == "manual" -> ParkingLogic.MANUAL_WINDOW_MS
+            else -> ParkingLogic.SEARCH_WINDOW_MS
+        }
+        val searchStartMs = System.currentTimeMillis()
+        s.thread = HandlerThread("parking-location").apply { start() }
+        s.handler = Handler(s.thread.looper)
+        val lm = appCtx.getSystemService(LocationManager::class.java)
+        s.listener = object : LocationListener {
             override fun onLocationChanged(loc: Location) {
-                if (loc.time < startedAtMs - 30_000L) return // cached old fix
+                if (loc.time < searchStartMs - 30_000L) return // cached old fix
+                if (!UiLogic.validLatLon(loc.latitude, loc.longitude)) return
                 val cand = Fix(loc.latitude, loc.longitude,
-                    if (loc.hasAccuracy()) loc.accuracy else 999f, loc.time)
-                best = ParkingLogic.betterFix(best, cand)
-                if (best!!.accuracyM <= ParkingLogic.GOOD_ACCURACY_M) handler.post { finish() }
+                    if (loc.hasAccuracy()) loc.accuracy else 999f, loc.time,
+                    loc.provider ?: "")
+                synchronized(captureLock) {
+                    if (s.cancelled || s.searchDone) return
+                    if (ParkingLogic.isCaptureOutlier(s.fixes, cand)) {
+                        AppLog.log("Parking fix rejected as outlier " +
+                            "(provider=${cand.provider}, acc=${cand.accuracyM.toInt()}m)")
+                        return
+                    }
+                    s.fixes += cand
+                }
+                val elapsed = System.currentTimeMillis() - searchStartMs
+                if (elapsed >= 6_000L &&
+                    ParkingLogic.consistentGoodFixes(synchronized(captureLock) { s.fixes.toList() }))
+                    s.handler.post { finishSearch(s, appCtx) }
             }
-            @Deprecated("deprecated in API 29") override fun onStatusChanged(p: String?, s: Int, e: Bundle?) {}
+            @Deprecated("deprecated in API 29") override fun onStatusChanged(p: String?, ss: Int, e: Bundle?) {}
             override fun onProviderEnabled(p: String) {}
             override fun onProviderDisabled(p: String) {}
         }
-        handler.post {
+        s.handler.post {
             var requested = false
             for (provider in listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)) {
                 try {
                     if (lm.isProviderEnabled(provider)) {
-                        lm.requestLocationUpdates(provider, 1000L, 0f, listener, thread.looper)
+                        lm.requestLocationUpdates(provider,
+                            if (provider == LocationManager.GPS_PROVIDER) 1000L else 2000L,
+                            0f, s.listener, s.thread.looper)
                         requested = true
                     }
                 } catch (_: Exception) {}
             }
-            if (!requested) finish()
-            else handler.postDelayed({ finish() }, windowMs)
+            if (!requested) finishSearch(s, appCtx)
+            else s.handler.postDelayed({ finishSearch(s, appCtx) }, windowMs)
         }
         return true
+    }
+
+    /** Search window ended (or early finish / cancel). Location thread. */
+    private fun finishSearch(s: CaptureSession, appCtxOrNull: Context?) {
+        val appCtx = appCtxOrNull ?: return
+        val lm = appCtx.getSystemService(LocationManager::class.java)
+        var callbacks: List<(ParkingRecord) -> Unit> = emptyList()
+        var rec: ParkingRecord? = null
+        synchronized(captureLock) {
+            if (s.searchDone) return
+            s.searchDone = true
+            try { lm.removeUpdates(s.listener) } catch (_: Exception) {}
+            s.thread.quitSafely()
+            if (s.cancelled) {
+                if (session === s) session = null
+                searching = false
+                notifySearching(appCtx, false)
+                return
+            }
+            val fixes = s.fixes.toList()
+            s.resultFix = ParkingLogic.aggregateFixes(fixes)
+                ?: lastKnownRecent(appCtx)
+            AppLog.log("Parking location search done: ${fixes.size} fixes " +
+                "(${fixes.count { it.isGps }} GPS), " +
+                (s.resultFix?.let { "accuracy ±${it.accuracyM.toInt()}m" } ?: "no fix"))
+            if (!s.confirmed) {
+                // Provisional: hold the fix until confirmation.
+                searching = false
+                return
+            }
+            if (session === s) session = null
+            searching = false
+            callbacks = s.callbacks.toList(); s.callbacks.clear()
+            val fix = s.resultFix
+            // Update ONLY the record created for this capture: if the
+            // user ended/deleted it or drove off during the search,
+            // never resurrect an active parking (review 1.6.3). A
+            // good early fix is not overwritten by a later capture.
+            val existing = s.recordId?.let { id ->
+                ParkingStore(appCtx).all().firstOrNull { it.id == id }
+            }
+            rec = when {
+                existing == null -> null // deleted meanwhile: stay deleted
+                fix == null -> existing
+                existing.lat == null ||
+                    (existing.accuracyM ?: 999f) > fix.accuracyM -> {
+                    existing.lat = fix.lat; existing.lon = fix.lon
+                    existing.accuracyM = fix.accuracyM; existing.address = null
+                    ParkingStore(appCtx).save(existing)
+                    existing
+                }
+                else -> existing
+            }
+        }
+        notifySearching(appCtx, false)
+        val r = rec ?: return
+        if (s.resultFix != null && r.address == null) geocodeAsync(appCtx, r)
+        mainHandler.post { callbacks.forEach { it(r) } }
     }
 
     private fun lastKnownRecent(ctx: Context): Fix? {
         if (!hasLocationPermission(ctx)) return null
         val lm = ctx.getSystemService(LocationManager::class.java)
-        var best: Fix? = null
+        val found = mutableListOf<Fix>()
         for (provider in listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER,
                 LocationManager.PASSIVE_PROVIDER)) {
             try {
                 val loc = lm.getLastKnownLocation(provider) ?: continue
                 if (System.currentTimeMillis() - loc.time > 2 * 60_000L) continue
-                val fix = Fix(loc.latitude, loc.longitude,
-                    if (loc.hasAccuracy()) loc.accuracy else 999f, loc.time)
-                best = ParkingLogic.betterFix(best, fix)
+                found += Fix(loc.latitude, loc.longitude,
+                    if (loc.hasAccuracy()) loc.accuracy else 999f, loc.time, provider)
             } catch (_: Exception) {}
         }
-        return best
+        // GPS last-known beats a fresher coarse network one.
+        return found.filter { it.isGps }.minByOrNull { it.accuracyM }
+            ?: found.minByOrNull { it.accuracyM }
     }
 
     /** Create or merge the active record; a new parking closes the old. */
@@ -534,7 +973,7 @@ object ParkingManager {
         val n = NotificationCompat.Builder(ctx, "parking")
             .setSmallIcon(R.drawable.ic_shortcut)
             .setContentTitle("מחפש מיקום חניה…")
-            .setContentText("שומר את מקום החניה, עד 2 דקות")
+            .setContentText("שומר את מקום החניה")
             .setContentIntent(openParkingIntent(ctx, 11))
             .setOngoing(true).setOnlyAlertOnce(true)
             .build()
