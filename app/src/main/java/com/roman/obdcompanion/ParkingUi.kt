@@ -102,12 +102,23 @@ class ParkingTab(private val activity: AppCompatActivity) : SensorEventListener,
     private lateinit var map: MapView
     private var selectedId: Long? = null
     private var currentLoc: Location? = null
-    // v1.7.2: smoothed displayed "me" point (marker/cone/line/nav
-    // anchor); currentLoc stays the raw accepted fix for distance.
+    // v1.8.0 single draw loop: sensors/location only set targets
+    // (currentLoc = raw accepted fix, targetHeadingDeg); the ~10 Hz
+    // draw loop alone advances the displayed point/heading/zoom
+    // toward them in small steps and draws once per tick.
+    // Distance/bearing always come from the raw fix.
     private var displayLat: Double? = null
     private var displayLon: Double? = null
-    private var lastDisplayAtMs = 0L
     private var headingDeg: Double? = null
+    private var targetHeadingDeg: Double? = null
+    private var displayedZoom: Double? = null
+    private var lastDrawAtMs = 0L
+    // Car target cached by refresh, so the draw loop never re-reads
+    // the store at 10 Hz.
+    private var carPoint: GeoPoint? = null
+    private var carId: Long? = null
+    private var carAccuracyM: Float? = null
+    private var accuracyKey = ""
     private var visible = false
     private var lastHistorySignature = ""
     private lateinit var parkBtn: Button
@@ -122,7 +133,7 @@ class ParkingTab(private val activity: AppCompatActivity) : SensorEventListener,
     private var navMode = true
     private var autoFrame = true
     private var pendingOutlier: Fix? = null
-    private lateinit var edgeArrowView: TextView
+    private lateinit var distancePillView: TextView
     private lateinit var navModeBtn: Button
     private lateinit var overviewBtn: Button
     private var smoothedHeading: Double? = null
@@ -136,14 +147,10 @@ class ParkingTab(private val activity: AppCompatActivity) : SensorEventListener,
     private lateinit var linePoly: Polyline
     private lateinit var carMarker: Marker
     private lateinit var meMarker: Marker
-    private var lastHeadingAtMs = 0L
-    private var lastSensorDrawMs = 0L
     private var useGpsHeading = false
     private var lastBearingDeg: Double? = null
     private var lastDistM: Double? = null
     private var built = false
-    private var lastMapDrawMs = 0L
-    private var lastDrawnHeading: Double? = null
 
     val view: View by lazy { build().also { built = true } }
 
@@ -173,12 +180,15 @@ class ParkingTab(private val activity: AppCompatActivity) : SensorEventListener,
         }
         val mapHeight = (activity.resources.displayMetrics.heightPixels * 0.42f).toInt()
             .coerceIn(dp(280), dp(460))
-        edgeArrowView = tv("⬆", 30f, Color.WHITE, bold = true).apply {
+        // v1.8.0: distance pill, shown whenever both locations are
+        // known (car on or off the map, also under 20 m); positioned
+        // by translation in the draw loop, no layout thrash.
+        distancePillView = tv("⬆", 20f, Color.WHITE, bold = true).apply {
             gravity = Gravity.CENTER
             background = rounded(teal, 14)
             setPadding(dp(10), dp(4), dp(10), dp(4))
             visibility = View.GONE
-            contentDescription = "הרכב מחוץ למפה, חץ לכיוונו"
+            contentDescription = "מרחק לרכב"
         }
         root.addView(FrameLayout(activity).apply {
             layoutParams = LinearLayout.LayoutParams(-1, mapHeight).apply { topMargin = dp(12) }
@@ -187,7 +197,7 @@ class ParkingTab(private val activity: AppCompatActivity) : SensorEventListener,
                 gravity = Gravity.TOP or Gravity.START
                 marginStart = dp(8); topMargin = dp(8)
             })
-            addView(edgeArrowView, FrameLayout.LayoutParams(-2, -2).apply {
+            addView(distancePillView, FrameLayout.LayoutParams(-2, -2).apply {
                 gravity = Gravity.TOP or Gravity.START
             })
         })
@@ -227,7 +237,6 @@ class ParkingTab(private val activity: AppCompatActivity) : SensorEventListener,
         mapRow.addView(navModeBtn)
         overviewBtn = button("סקירה") {
             navMode = false; autoFrame = true; lastFramedKey = ""
-            map.mapOrientation = 0f
             updateModeButtons(); refresh()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(6); topMargin = dp(8) }
@@ -408,21 +417,38 @@ class ParkingTab(private val activity: AppCompatActivity) : SensorEventListener,
             AppLog.log("Parking startSensors failed: ${e.javaClass.simpleName}: ${e.message}")
         }
         handler.removeCallbacks(tick); handler.post(tick)
+        lastDrawAtMs = 0L
+        handler.removeCallbacks(drawTick); handler.post(drawTick)
         refresh(forceHistory = true)
     }
     fun onHide() {
         if (!visible || !built) return
         visible = false
         currentLoc = null
-        displayLat = null; displayLon = null; lastDisplayAtMs = 0L
+        displayLat = null; displayLon = null
         pendingOutlier = null
-        lastHeadingAtMs = 0L
+        lastDrawAtMs = 0L
         handler.removeCallbacks(tick)
+        handler.removeCallbacks(drawTick)
+        if (::distancePillView.isInitialized) distancePillView.visibility = View.GONE
         stopSensors()
         try { map.onPause() } catch (_: Exception) {}
     }
     private val tick = object : Runnable {
         override fun run() { if (visible) { refresh(); handler.postDelayed(this, 1000) } }
+    }
+
+    /** The one draw loop (v1.8.0): ~10 Hz while the tab is visible,
+     * stopped on hide. A failed frame is logged, never fatal, and
+     * the loop still reschedules. */
+    private val drawTick = object : Runnable {
+        override fun run() {
+            if (!visible || !built) return
+            try { drawFrame() } catch (e: Exception) {
+                AppLog.log("Parking draw failed: ${e.javaClass.simpleName}: ${e.message}")
+            }
+            if (visible) handler.postDelayed(this, 100)
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -460,14 +486,11 @@ class ParkingTab(private val activity: AppCompatActivity) : SensorEventListener,
     override fun onSensorChanged(event: SensorEvent) {
         if (event.sensor.type != Sensor.TYPE_ROTATION_VECTOR || !visible || !built) return
         if (event.values == null || event.values.size < 3) return
-        val now = System.currentTimeMillis()
-        if (now - lastSensorDrawMs < 50) return // at most 20 heading updates/s
-        lastSensorDrawMs = now
         val r = FloatArray(9); val o = FloatArray(3)
         SensorManager.getRotationMatrixFromVector(r, event.values)
         SensorManager.getOrientation(r, o)
         headingDeg = (Math.toDegrees(o[0].toDouble()) + 360.0) % 360.0
-        updateHeading(now)
+        updateHeadingTarget() // target only; the draw loop draws
     }
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {
         if (::compassHint.isInitialized)
@@ -487,79 +510,31 @@ class ParkingTab(private val activity: AppCompatActivity) : SensorEventListener,
         when (ParkingLogic.acceptMeFix(cur, cand, pendingOutlier, System.currentTimeMillis())) {
             ParkingLogic.MeDecision.ACCEPT -> {
                 currentLoc = loc; pendingOutlier = null
-                val nowMs = System.currentTimeMillis()
-                val dt = if (lastDisplayAtMs > 0) nowMs - lastDisplayAtMs else 1000L
-                lastDisplayAtMs = nowMs
-                val smoothed = UiLogic.smoothDisplayPoint(
-                    displayLat, displayLon, loc.latitude, loc.longitude, dt)
-                displayLat = smoothed.first; displayLon = smoothed.second
+                // Displayed point chases this raw fix in the draw
+                // loop, interpolated between 1 Hz samples.
             }
             ParkingLogic.MeDecision.HOLD_OUTLIER -> { pendingOutlier = cand; return }
             ParkingLogic.MeDecision.REJECT -> return
         }
-        if (visible && built) { updateHeading(System.currentTimeMillis()); renderMapAndArrow() }
+        if (visible && built) { updateHeadingTarget(); updateParkingTargets() }
     }
 
     /**
      * One clear heading source with hysteresis: GPS course only in a
      * steady walk (on above 1.5 m/s, off below 0.8 m/s), compass
-     * otherwise. Smoothing is time-based, so a 90-degree turn
-     * settles in about a second at any sample rate (v1.6.1; before,
-     * the map redrew once a second and took ~8 s).
+     * otherwise. Sets the target only; the displayed heading chases
+     * it in the draw loop (v1.8.0).
      */
-    private fun updateHeading(nowMs: Long) {
+    private fun updateHeadingTarget() {
         val cur = currentLoc
         val speed = cur?.speed ?: 0f
         if (cur != null && cur.hasBearing()) {
             if (speed > 1.5f) useGpsHeading = true
             else if (speed < 0.8f) useGpsHeading = false
         } else useGpsHeading = false
-        val raw = if (useGpsHeading && cur != null) cur.bearing.toDouble() else headingDeg
-            ?: return
-        val dt = if (lastHeadingAtMs > 0) nowMs - lastHeadingAtMs else 50L
-        lastHeadingAtMs = nowMs
-        smoothedHeading = UiLogic.smoothHeadingTimed(smoothedHeading, raw, dt)
-        applyHeading()
-    }
-
-    /**
-     * Rotate map, north badge, cone and arrow from the smoothed
-     * heading. In navigation view the map also recenters so "אני"
-     * stays anchored bottom-center and the world turns around it
-     * (v1.7.0); overview is north-up and does not recenter.
-     */
-    private fun applyHeading() {
-        if (!::map.isInitialized) return
-        map.mapOrientation = UiLogic.mapRotationDeg(
-            smoothedHeading, currentLoc?.speed ?: 0f, navMode)
-        if (::northBadge.isInitialized) northBadge.rotation = map.mapOrientation
-        val cur = currentLoc
-        if (cur != null && smoothedHeading != null && ::conePoly.isInitialized &&
-            UiLogic.validLatLon(cur.latitude, cur.longitude)) {
-            conePoly.points = conePoints(displayPoint() ?: GeoPoint(cur.latitude, cur.longitude), smoothedHeading!!)
-            setOverlay(conePoly, true)
-        } else if (::conePoly.isInitialized) setOverlay(conePoly, false)
-        val bearing = lastBearingDeg; val dist = lastDistM
-        if (bearing != null && dist != null && dist >= 20 && smoothedHeading != null
-            && ::arrowView.isInitialized) {
-            arrowView.text = "⬆"
-            arrowView.rotation = ParkingLogic.arrowRotationDeg(bearing, smoothedHeading!!)
-        }
-        // v1.6.2: a full map redraw at 20 Hz is heavy; redraw at most
-        // every 100 ms and only when the heading actually moved.
-        // v1.7.1: 2-degree dead band (was 0.5) so compass noise does
-        // not tremble the whole rotating map; v1.7.2: 3 degrees,
-        // still jumpy while rotating (Roman).
-        val now = System.currentTimeMillis()
-        val h = smoothedHeading
-        val moved = h == null || lastDrawnHeading == null ||
-            UiLogic.headingDeltaDeg(lastDrawnHeading!!, h) >= 3.0
-        if (moved && now - lastMapDrawMs >= 100) {
-            lastMapDrawMs = now; lastDrawnHeading = h
-            if (navMode) centerNavMap()
-            updateEdgeArrow()
-            map.invalidate()
-        }
+        val raw = if (useGpsHeading && cur != null) cur.bearing.toDouble()
+            else headingDeg ?: return
+        if (raw.isFinite()) targetHeadingDeg = raw
     }
 
     /** Smoothed displayed point, falling back to the raw fix. */
@@ -571,71 +546,196 @@ class ParkingTab(private val activity: AppCompatActivity) : SensorEventListener,
     }
 
     /**
-     * Navigation view framing: zoom keeps the car on screen until
-     * the clamp, center sits ahead of "אני" so the marker anchors
-     * bottom-center. Guarded like all map work (v1.6.2): only with
-     * a laid-out map and valid coordinates, errors logged.
+     * The single draw frame (v1.8.0, ~10 Hz while visible): advance
+     * displayed heading + displayed point + displayed zoom together
+     * in one small fixed step toward their targets, then set
+     * orientation, center, cone, markers, line, arrow and distance
+     * pill, and invalidate once. No dead zone and no separate
+     * throttle: the loop rate and the fixed smoothing are the only
+     * gates, so rotation and recentering can no longer fight.
+     * Guarded like all map work (v1.6.2): laid-out map and valid
+     * coordinates only; the caller logs and keeps the loop alive.
      */
-    private fun centerNavMap() {
-        val cur = currentLoc ?: return
-        val anchor = displayPoint() ?: return
-        if (!navMode || map.width <= 0 || map.height <= 0) return
-        if (!UiLogic.validLatLon(cur.latitude, cur.longitude)) return
+    private fun drawFrame() {
+        if (!::map.isInitialized) return
+        val now = System.currentTimeMillis()
+        val dt = if (lastDrawAtMs > 0) now - lastDrawAtMs else 100L
+        lastDrawAtMs = now
+        val cur = currentLoc
+        // Advance displayed state toward targets, together.
+        targetHeadingDeg?.let {
+            smoothedHeading = UiLogic.smoothHeadingTimed(smoothedHeading, it, dt)
+        }
+        if (cur != null && UiLogic.validLatLon(cur.latitude, cur.longitude)) {
+            val p = UiLogic.smoothDisplayPoint(
+                displayLat, displayLon, cur.latitude, cur.longitude, dt)
+            displayLat = p.first; displayLon = p.second
+        }
+        val heading = smoothedHeading
+        val me = displayPoint()
+        val car = carPoint
+        // Orientation + north badge.
+        map.mapOrientation = UiLogic.mapRotationDeg(
+            heading, cur?.speed ?: 0f, navMode)
+        if (::northBadge.isInitialized) northBadge.rotation = map.mapOrientation
+        // Markers, accuracy circle, line, facing cone.
+        if (car != null) {
+            carMarker.position = car; setOverlay(carMarker, true)
+            val acc = carAccuracyM?.takeIf { it > 0 && it.isFinite() }
+            if (acc != null) {
+                val key = "${car.latitude},${car.longitude},$acc"
+                if (key != accuracyKey) {
+                    accuracyKey = key
+                    accuracyPoly.points = Polygon.pointsAsCircle(car, acc.toDouble())
+                }
+                setOverlay(accuracyPoly, true)
+            } else { accuracyKey = ""; setOverlay(accuracyPoly, false) }
+        } else { setOverlay(carMarker, false); setOverlay(accuracyPoly, false) }
+        if (me != null && cur != null) {
+            meMarker.position = me; setOverlay(meMarker, true)
+            if (car != null) {
+                linePoly.setPoints(listOf(me, car)); setOverlay(linePoly, true)
+            } else setOverlay(linePoly, false)
+            if (heading != null) {
+                conePoly.points = conePoints(me, heading)
+                setOverlay(conePoly, true)
+            } else setOverlay(conePoly, false)
+        } else {
+            setOverlay(meMarker, false); setOverlay(linePoly, false)
+            setOverlay(conePoly, false)
+        }
+        // Framing: navigation anchors "אני" bottom-center with a
+        // continuously smoothed zoom (no 0.5 steps); overview is
+        // north-up and reframes only on a distance-bucket change,
+        // so manual pan/zoom there is left alone.
+        if (map.width > 0 && map.height > 0) {
+            if (navMode && me != null && cur != null) {
+                val dist = lastDistM
+                if (dist != null && dist.isFinite()) {
+                    val targetZoom = UiLogic.navZoomContinuous(
+                        dist, map.height, me.latitude)
+                    displayedZoom = UiLogic.smoothZoom(displayedZoom, targetZoom, dt)
+                }
+                if (dist != null && dist.isFinite()) {
+                    val zoom = displayedZoom ?: map.zoomLevelDouble
+                    if (kotlin.math.abs(map.zoomLevelDouble - zoom) >= 0.01)
+                        map.controller.setZoom(zoom)
+                } else displayedZoom = map.zoomLevelDouble
+                val offsetM = ParkingLogic.navCenterOffsetM(
+                    map.height, me.latitude, map.zoomLevelDouble)
+                val rad = Math.toRadians(heading ?: 0.0)
+                val centerLat = me.latitude + offsetM * cos(rad) / 111_320.0
+                val centerLon = me.longitude + offsetM * sin(rad) /
+                    (111_320.0 * cos(Math.toRadians(me.latitude)))
+                if (UiLogic.validLatLon(centerLat, centerLon))
+                    map.controller.setCenter(GeoPoint(centerLat, centerLon))
+            } else if (!navMode) {
+                displayedZoom = map.zoomLevelDouble // track manual zoom
+                frameOverviewIfNeeded(cur, car)
+            } else if (car != null && cur == null &&
+                lastFramedKey != "park:${carId}") {
+                lastFramedKey = "park:${carId}"
+                displayedZoom = 17.0
+                map.controller.setZoom(17.0)
+                map.controller.setCenter(car)
+            }
+        }
+        // Direction arrow under the map: raw bearing, displayed heading.
+        val bearing = lastBearingDeg; val dist = lastDistM
+        if (::arrowView.isInitialized) {
+            arrowView.rotation = if (bearing != null && dist != null &&
+                dist >= 20 && heading != null)
+                ParkingLogic.arrowRotationDeg(bearing, heading) else 0f
+        }
+        updateDistancePill(cur, car, bearing, dist, heading)
+        map.invalidate()
+    }
+
+    /** Overview auto-frame (both markers, or the car alone), once
+     * per distance bucket; errors logged, zoom fallback kept. */
+    private fun frameOverviewIfNeeded(cur: Location?, car: GeoPoint?) {
+        if (car == null) return
+        if (cur == null) {
+            if (lastFramedKey != "park:${carId}") {
+                lastFramedKey = "park:${carId}"
+                map.controller.setZoom(17.0)
+                map.controller.setCenter(car)
+            }
+            return
+        }
+        val dist = lastDistM ?: return
+        if (!autoFrame) return
+        val key = "${carId}:${UiLogic.zoomForDistanceM(dist)}"
+        if (key == lastFramedKey) return
+        lastFramedKey = key
         try {
-            val dist = lastDistM ?: 0.0
-            val zoom = ParkingLogic.navZoom(dist, map.height, anchor.latitude)
-            if (kotlin.math.abs(map.zoomLevelDouble - zoom) >= 0.5)
-                map.controller.setZoom(zoom)
-            val heading = smoothedHeading ?: 0.0
-            val offsetM = ParkingLogic.navCenterOffsetM(
-                map.height, anchor.latitude, map.zoomLevelDouble)
-            val rad = Math.toRadians(heading)
-            val centerLat = anchor.latitude + offsetM * cos(rad) / 111_320.0
-            val centerLon = anchor.longitude + offsetM * sin(rad) /
-                (111_320.0 * cos(Math.toRadians(anchor.latitude)))
-            if (UiLogic.validLatLon(centerLat, centerLon))
-                map.controller.setCenter(GeoPoint(centerLat, centerLon))
+            val pad = UiLogic.boundsPaddingDeg(
+                cur.latitude, cur.longitude, car.latitude, car.longitude)
+            val box = BoundingBox(
+                (maxOf(cur.latitude, car.latitude) + pad).coerceAtMost(85.0),
+                (maxOf(cur.longitude, car.longitude) + pad).coerceAtMost(180.0),
+                (minOf(cur.latitude, car.latitude) - pad).coerceAtLeast(-85.0),
+                (minOf(cur.longitude, car.longitude) - pad).coerceAtLeast(-180.0))
+            map.zoomToBoundingBox(box, true, dp(24))
+            if (map.zoomLevelDouble > 19.0) map.controller.setZoom(19.0)
         } catch (e: Exception) {
-            AppLog.log("Parking nav center failed: ${e.javaClass.simpleName}: ${e.message}")
+            AppLog.log("Parking frame failed: ${e.javaClass.simpleName}: ${e.message}")
+            try {
+                map.controller.setZoom(UiLogic.zoomForDistanceM(dist))
+                map.controller.setCenter(car)
+            } catch (_: Exception) {}
         }
     }
 
     /**
-     * Edge arrow (v1.7.0): when the car is off the navigation map,
-     * an arrow at the map edge points toward it with the distance —
-     * at the bottom with "מאחוריך" when facing away from the car.
+     * Distance pill (v1.8.0): always shown when both locations are
+     * known — car on the map or off it, any distance, also under
+     * 20 m. In navigation view it sits at the car's projected spot
+     * (clamped to the map edge when off screen); in overview at the
+     * car's projected spot too. Glyph points relative to facing
+     * (navigation) or north (overview); no extra wording.
      */
-    private fun updateEdgeArrow() {
-        if (!::edgeArrowView.isInitialized) return
-        val cur = currentLoc; val bearing = lastBearingDeg; val dist = lastDistM
-        val heading = smoothedHeading
-        if (!navMode || cur == null || bearing == null || dist == null ||
-            heading == null || dist < 20 || map.width <= 0 || map.height <= 0) {
-            edgeArrowView.visibility = View.GONE
+    private fun updateDistancePill(cur: Location?, car: GeoPoint?,
+                                   bearing: Double?, dist: Double?,
+                                   heading: Double?) {
+        if (!::distancePillView.isInitialized) return
+        if (cur == null || car == null || bearing == null || dist == null ||
+            !dist.isFinite() || map.width <= 0 || map.height <= 0) {
+            distancePillView.visibility = View.GONE
             return
         }
-        val rel = bearing - heading
-        val edge = ParkingLogic.edgeArrow(rel, dist, map.width, map.height,
-            cur.latitude, map.zoomLevelDouble, dp(44).toDouble())
-        if (!edge.offScreen) { edgeArrowView.visibility = View.GONE; return }
-        // Arrow glyph by octant, pill itself unrotated so the
-        // distance text stays readable even when the car is behind.
-        val relDeg = ((rel % 360.0) + 360.0) % 360.0
-        val glyph = listOf("⬆", "↗", "➡", "↘", "⬇", "↙", "⬅", "↖")[
-            (((relDeg + 22.5) % 360.0) / 45.0).toInt() % 8]
-        edgeArrowView.text = "$glyph ${ParkingLogic.formatDistance(dist)}" +
-            if (edge.behind) " · מאחוריך" else ""
-        edgeArrowView.rotation = 0f
-        edgeArrowView.visibility = View.VISIBLE
-        edgeArrowView.post {
-            val lp = edgeArrowView.layoutParams as? FrameLayout.LayoutParams
-                ?: return@post
-            lp.leftMargin = (edge.xPx - edgeArrowView.width / 2).toInt()
-                .coerceIn(0, (map.width - edgeArrowView.width).coerceAtLeast(0))
-            lp.topMargin = (edge.yPx - edgeArrowView.height / 2).toInt()
-                .coerceIn(0, (map.height - edgeArrowView.height).coerceAtLeast(0))
-            edgeArrowView.layoutParams = lp
+        val relDeg = if (navMode && heading != null) bearing - heading else bearing
+        val glyph = if (dist < 20) "✓" else listOf(
+            "⬆", "↗", "➡", "↘", "⬇", "↙", "⬅", "↖")[
+            ((((relDeg + 22.5) % 360.0) + 360.0) % 360.0 / 45.0).toInt() % 8]
+        val text = "$glyph ${ParkingLogic.formatDistance(dist)}"
+        if (distancePillView.text.toString() != text) {
+            distancePillView.text = text
+            distancePillView.contentDescription =
+                "מרחק לרכב ${ParkingLogic.formatDistance(dist)}"
         }
+        // Projected car position, clamped inside the map.
+        var xPx: Double; var yPx: Double
+        if (navMode && heading != null) {
+            val edge = ParkingLogic.edgeArrow(bearing - heading, dist,
+                map.width, map.height, cur.latitude,
+                map.zoomLevelDouble, dp(44).toDouble())
+            xPx = edge.xPx; yPx = edge.yPx
+            if (!edge.offScreen) yPx -= dp(52) // sit above the P marker
+        } else {
+            val pt = try {
+                map.projection.toPixels(car, android.graphics.Point())
+            } catch (_: Exception) { null }
+            if (pt == null) { distancePillView.visibility = View.GONE; return }
+            xPx = pt.x.toDouble(); yPx = pt.y.toDouble() - dp(52)
+        }
+        distancePillView.visibility = View.VISIBLE
+        val w = distancePillView.width.takeIf { it > 0 } ?: dp(96)
+        val h = distancePillView.height.takeIf { it > 0 } ?: dp(40)
+        distancePillView.translationX = (xPx - w / 2).toFloat()
+            .coerceIn(0f, (map.width - w).coerceAtLeast(0).toFloat())
+        distancePillView.translationY = (yPx - h / 2).toFloat()
+            .coerceIn(0f, (map.height - h).coerceAtLeast(0).toFloat())
     }
     @Deprecated("deprecated in API 29") override fun onStatusChanged(p: String?, s: Int, e: Bundle?) {}
     override fun onProviderEnabled(p: String) {}
@@ -871,7 +971,7 @@ class ParkingTab(private val activity: AppCompatActivity) : SensorEventListener,
         endBtn.visibility = if (hasActive) View.VISIBLE else View.GONE
         editBtn.visibility = if (hasActive) View.VISIBLE else View.GONE
         reminderBtn.visibility = if (hasActive) View.VISIBLE else View.GONE
-        renderMapAndArrow()
+        updateParkingTargets()
         val signature = store.all().joinToString("|") {
             "${it.id}:${it.endedAtMs}:${it.address}:${it.paid}"
         }
@@ -881,86 +981,30 @@ class ParkingTab(private val activity: AppCompatActivity) : SensorEventListener,
         }
     }
 
-    private fun renderMapAndArrow() {
+    /**
+     * Targets + texts only (v1.8.0): cache the car point and compute
+     * raw distance/bearing for the draw loop and the labels under
+     * the map. All map drawing happens in drawFrame, once per tick.
+     * Distance is always in the label when both locations are known,
+     * also under 20 m.
+     */
+    private fun updateParkingTargets() {
         val rec = selected()
         val cur = currentLoc
-        applyHeading()
-        if (rec?.lat != null && rec.lon != null && UiLogic.validLatLon(rec.lat!!, rec.lon!!)) {
-            val parkPoint = GeoPoint(rec.lat!!, rec.lon!!)
-            carMarker.position = parkPoint; setOverlay(carMarker, true)
-            val acc = rec.accuracyM?.takeIf { it > 0 }
-            if (acc != null && acc.isFinite()) {
-                accuracyPoly.points = Polygon.pointsAsCircle(parkPoint, acc.toDouble())
-                setOverlay(accuracyPoly, true)
-            } else setOverlay(accuracyPoly, false)
-            if (cur != null) {
-                val curPoint = displayPoint() ?: GeoPoint(cur.latitude, cur.longitude)
-                meMarker.position = curPoint; setOverlay(meMarker, true)
-                linePoly.setPoints(listOf(curPoint, parkPoint)); setOverlay(linePoly, true)
-                val dist = ParkingLogic.haversineM(cur.latitude, cur.longitude, rec.lat!!, rec.lon!!)
-                if (navMode) {
-                    // Navigation view: "אני" anchored bottom-center,
-                    // zoom keeps the car on screen until the clamp;
-                    // beyond it the edge arrow points to the car.
-                    lastDistM = dist
-                    lastBearingDeg = ParkingLogic.bearingDeg(
-                        cur.latitude, cur.longitude, rec.lat!!, rec.lon!!)
-                    centerNavMap()
-                    updateEdgeArrow()
-                }
-                // Overview: auto-frame both markers; reframe only
-                // when the distance bucket changes, so the map
-                // doesn't jump on every GPS sample.
-                val key = "${rec.id}:${UiLogic.zoomForDistanceM(dist)}"
-                if (!navMode && autoFrame && key != lastFramedKey && map.width > 0 && map.height > 0) {
-                    // Only frame once laid out: entering the tab, the
-                    // map may still be 0x0 and zoomToBoundingBox with
-                    // negative usable size is a crash candidate.
-                    lastFramedKey = key
-                    try {
-                        val pad = UiLogic.boundsPaddingDeg(cur.latitude, cur.longitude, rec.lat!!, rec.lon!!)
-                        val box = BoundingBox(
-                            (maxOf(cur.latitude, rec.lat!!) + pad).coerceAtMost(85.0),
-                            (maxOf(cur.longitude, rec.lon!!) + pad).coerceAtMost(180.0),
-                            (minOf(cur.latitude, rec.lat!!) - pad).coerceAtLeast(-85.0),
-                            (minOf(cur.longitude, rec.lon!!) - pad).coerceAtLeast(-180.0))
-                        map.zoomToBoundingBox(box, true, dp(24))
-                        if (map.zoomLevelDouble > 19.0) map.controller.setZoom(19.0)
-                    } catch (e: Exception) {
-                        AppLog.log("Parking frame failed: ${e.javaClass.simpleName}: ${e.message}")
-                        try {
-                            map.controller.setZoom(UiLogic.zoomForDistanceM(dist))
-                            map.controller.setCenter(parkPoint)
-                        } catch (_: Exception) {}
-                    }
-                }
-            } else {
-                setOverlay(meMarker, false); setOverlay(linePoly, false); setOverlay(conePoly, false)
-                if (::edgeArrowView.isInitialized) edgeArrowView.visibility = View.GONE
-                if (lastFramedKey != "park:${rec.id}") {
-                    lastFramedKey = "park:${rec.id}"
-                    map.controller.setZoom(17.0)
-                    map.controller.setCenter(parkPoint)
-                }
-            }
-            map.invalidate()
-        } else {
-            setOverlay(carMarker, false); setOverlay(accuracyPoly, false)
-            setOverlay(linePoly, false)
-            if (cur != null && UiLogic.validLatLon(cur.latitude, cur.longitude)) {
-                meMarker.position = displayPoint() ?: GeoPoint(cur.latitude, cur.longitude)
-                setOverlay(meMarker, true)
-            } else { setOverlay(meMarker, false); setOverlay(conePoly, false) }
-            map.invalidate()
-        }
-        if (rec?.lat == null || rec.lon == null || !UiLogic.validLatLon(rec.lat!!, rec.lon!!)) {
+        if (rec?.lat == null || rec.lon == null ||
+            !UiLogic.validLatLon(rec.lat!!, rec.lon!!)) {
+            carPoint = null; carId = rec?.id; carAccuracyM = null
             lastBearingDeg = null; lastDistM = null
-            arrowView.rotation = 0f
+            arrowView.text = "⬆"
             distanceView.text = "אין מיקום שמור לחניה הנבחרת"
             return
         }
+        carPoint = GeoPoint(rec.lat!!, rec.lon!!)
+        carId = rec.id
+        carAccuracyM = rec.accuracyM
         if (cur == null) {
             lastBearingDeg = null; lastDistM = null
+            arrowView.text = "⬆"
             distanceView.text = if (ParkingManager.hasLocationPermission(activity))
                 "מחפש את המיקום הנוכחי…" else "אשר הרשאת מיקום כדי לראות כיוון ומרחק"
             return
@@ -969,13 +1013,12 @@ class ParkingTab(private val activity: AppCompatActivity) : SensorEventListener,
         val bearing = ParkingLogic.bearingDeg(cur.latitude, cur.longitude, rec.lat!!, rec.lon!!)
         lastDistM = dist; lastBearingDeg = bearing
         if (dist < 20) {
-            arrowView.text = "✓"; arrowView.rotation = 0f
+            arrowView.text = "✓"
+            arrowView.contentDescription = "קרוב לרכב"
             distanceView.text = "אתה קרוב לרכב · ${ParkingLogic.formatDistance(dist)}"
             return
         }
         arrowView.text = "⬆"
-        arrowView.rotation = if (smoothedHeading != null)
-            ParkingLogic.arrowRotationDeg(bearing, smoothedHeading!!) else 0f
         arrowView.contentDescription = "חץ לכיוון הרכב, ${ParkingLogic.compassText(bearing)}"
         distanceView.text = "${ParkingLogic.formatDistance(dist)} · ${ParkingLogic.compassText(bearing)}" +
             (rec.accuracyM?.let { " · מיקום משוער, דיוק כ־${it.toInt()} מ׳" } ?: "")

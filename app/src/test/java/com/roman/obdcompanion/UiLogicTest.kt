@@ -61,8 +61,13 @@ class UiLogicTest {
         h = 0.0
         repeat(12) { h = UiLogic.smoothHeadingTimed(h, 90.0, 250) }
         assertEquals(90.0, h!!, 2.0)
-        // Dead band: tiny compass jitter while standing does not move it.
-        assertEquals(45.0, UiLogic.smoothHeadingTimed(45.0, 46.0, 50), 0.001)
+        // v1.8.0: no dead band — tiny jitter moves it only a tiny
+        // step, and the 10 Hz draw loop is the only gate.
+        val jitter = UiLogic.smoothHeadingTimed(45.0, 46.0, 100)
+        assertTrue(jitter in 45.0..45.2)
+        // One 100 ms draw-loop step of a 90-degree turn is small.
+        val step = UiLogic.smoothHeadingTimed(0.0, 90.0, 100)
+        assertTrue(step in 5.0..20.0)
         // First sample and 0/360 normalization.
         assertEquals(10.0, UiLogic.smoothHeadingTimed(null, 370.0, 50), 0.001)
         assertEquals(0f, UiLogic.mapRotationDeg(90.0, 0f, false))
@@ -76,10 +81,30 @@ class UiLogicTest {
         assertFalse(UiLogic.validLatLon(32.08, Double.POSITIVE_INFINITY))
         assertFalse(UiLogic.validLatLon(91.0, 34.78))
         assertFalse(UiLogic.validLatLon(32.08, 181.0))
-        // Heading redraw throttle delta wraps across 0/360.
-        assertEquals(20.0, UiLogic.headingDeltaDeg(350.0, 10.0), 0.001)
-        assertEquals(0.0, UiLogic.headingDeltaDeg(45.0, 405.0), 0.001)
-        assertEquals(180.0, UiLogic.headingDeltaDeg(0.0, 180.0), 0.001)
+    }
+
+    @Test fun continuousNavZoomAndZoomSmoothing() {
+        val h = 1000
+        // Same geometry as the bucketed ParkingLogic.navZoom, within
+        // its half-step bucket, but not itself bucketed to 0.5.
+        for (d in listOf(30.0, 80.0, 200.0, 700.0, 3000.0)) {
+            val cont = UiLogic.navZoomContinuous(d, h, 32.0)
+            assertEquals(ParkingLogic.navZoom(d, h, 32.0), cont, 0.26)
+            assertTrue(cont in 14.0..19.0)
+        }
+        val z1 = UiLogic.navZoomContinuous(300.0, h, 32.0)
+        val z2 = UiLogic.navZoomContinuous(330.0, h, 32.0)
+        assertTrue(z1 > z2) // closer car, higher zoom, smoothly
+        assertTrue(kotlin.math.abs(z1 - z2) < 0.5) // no half-step jump
+        assertEquals(14.0, UiLogic.navZoomContinuous(20_000.0, h, 32.0), 0.001)
+        assertEquals(17.0, UiLogic.navZoomContinuous(100.0, 0, 32.0), 0.001)
+        // Displayed zoom chases in small 100 ms steps, then settles.
+        assertEquals(18.0, UiLogic.smoothZoom(null, 18.0, 100), 0.001)
+        var z: Double? = 15.0
+        val first = UiLogic.smoothZoom(z, 18.0, 100)
+        assertTrue(first in 15.0..15.6)
+        repeat(30) { z = UiLogic.smoothZoom(z, 18.0, 100) }
+        assertEquals(18.0, z!!, 0.05)
     }
 
     @Test fun displayPointSmoothing() {
@@ -90,10 +115,13 @@ class UiLogicTest {
         // Sub-metre GPS noise does not move the display at all.
         assertEquals(lat to lon,
             UiLogic.smoothDisplayPoint(lat, lon, lat + 0.5 * mLat, lon, 1000))
-        // A 2 m noise step moves it only part-way, never the full jump.
+        // A 2 m noise step moves it only part-way, never the full
+        // jump; one 100 ms draw-loop step moves it only a little.
         val stepped = UiLogic.smoothDisplayPoint(lat, lon, lat + 2 * mLat, lon, 1000)
         val movedM = (stepped.first - lat) / mLat
-        assertTrue(movedM in 0.5..1.5)
+        assertTrue(movedM in 0.5..1.8)
+        val tick = UiLogic.smoothDisplayPoint(lat, lon, lat + 2 * mLat, lon, 100)
+        assertTrue((tick.first - lat) / mLat in 0.0..0.5)
         // No elapsed time, no movement.
         assertEquals(lat to lon,
             UiLogic.smoothDisplayPoint(lat, lon, lat + 10 * mLat, lon, 0))
@@ -106,7 +134,7 @@ class UiLogicTest {
             dLat = p.first; dLon = p.second
         }
         val lagM = (tLat - dLat) / mLat
-        assertTrue(lagM in 0.0..4.0)
+        assertTrue(lagM in 0.0..2.0)
         // Standing still after walking, the display settles on target.
         repeat(10) {
             val p = UiLogic.smoothDisplayPoint(dLat, dLon, tLat, lon, 1000)

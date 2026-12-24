@@ -291,70 +291,237 @@ object ExplorerLog {
     } catch (_: Exception) { "" }
 }
 
-// ---------- differential experiment analysis ----------
+// ---------- guided experiment: behaviour, state machine, analysis (v1.8) ----------
+/** What kind of thing the user is hunting. Templates are by behaviour,
+ *  not by car part: a door, a lock and a lamp are all TOGGLE. */
+enum class BehaviorType(val labelHe: String, val hintHe: String) {
+    TOGGLE("אירוע דו־מצבי", "דלת, נעילה, אור, בלם יד — מצב א׳ ומצב ב׳"),
+    MOMENTARY("לחצן רגעי", "צפצוף, הבהוב, לחיצת כפתור — אירוע קצר וחוזר"),
+    CHANGING("ערך משתנה", "טמפרטורה, לחץ, מפלס — ערך ידוע בשתי נקודות"),
+    CONDITIONS("השוואת תנאים", "מנוע קר מול חם, סוויץ׳ כבוי מול דלוק")
+}
+
 data class ExpSample(val tMs: Long, val candidateId: String, val bytes: List<Int>)
 data class ExpEvent(val tMs: Long, val label: String)
-data class RankedByte(
+/** One labelled stretch of recording. state "A"/"B" is evidence;
+ *  state "X" is the transition itself and is excluded from analysis. */
+data class ExpSegment(val state: String, val startMs: Long, val endMs: Long)
+
+data class RankedSignal(
     val candidateId: String, val byteIndex: Int, val bit: Int, // bit -1 = whole byte
-    val score: Double, val before: String, val after: String, val note: String
-)
+    val score: Double, // 0..1, explained in evidence
+    val valueA: Int, val valueB: Int,
+    val cyclesOk: Int, val cyclesTotal: Int,
+    val samplesUsed: Int, val evidence: String
+) {
+    val whatHe: String get() = if (bit < 0) "בייט ${'A' + byteIndex}"
+        else "בייט ${'A' + byteIndex} ביט $bit"
+    fun formula(): String {
+        val letter = 'A' + byteIndex
+        return if (bit < 0) "$letter" else "($letter>>$bit)&1"
+    }
+}
+
+enum class ExpPhase { SETUP, BASELINE_A, READY_TO_B, TRANSITION_TO_B, SAMPLE_B,
+    READY_TO_A, TRANSITION_TO_A, DONE }
+
+/**
+ * Pure state machine for one guided experiment (v1.8). One phase at a
+ * time, one primary action per phase. reset() is the single explicit
+ * "new experiment": samples, segments, events AND the ranked result
+ * are cleared together — the v1.7 bug was lastRanked surviving into
+ * the next experiment and being saved as its result.
+ */
+class GuidedExperiment {
+    var phase: ExpPhase = ExpPhase.SETUP; private set
+    var cycles: Int = 0; private set
+    val samples = mutableListOf<ExpSample>()
+    val segments = mutableListOf<ExpSegment>()
+    val events = mutableListOf<ExpEvent>()
+    var ranked: List<RankedSignal> = emptyList()
+    private var segmentStartMs: Long = 0
+    private var currentState: String = "A"
+
+    fun reset() {
+        phase = ExpPhase.SETUP; cycles = 0
+        synchronized(samples) { samples.clear() }
+        synchronized(segments) { segments.clear() }
+        synchronized(events) { events.clear() }
+        ranked = emptyList(); segmentStartMs = 0; currentState = "A"
+    }
+    fun startBaseline(nowMs: Long): Boolean {
+        if (phase != ExpPhase.SETUP && phase != ExpPhase.DONE) return false
+        // Starting again from DONE is a new experiment: clear everything.
+        if (phase == ExpPhase.DONE) reset()
+        phase = ExpPhase.BASELINE_A; currentState = "A"; segmentStartMs = nowMs
+        events += ExpEvent(nowMs, "בסיס A")
+        return true
+    }
+    /** Baseline/sample stretch has enough samples: wait for the user. */
+    fun stretchReady(): Boolean {
+        phase = when (phase) {
+            ExpPhase.BASELINE_A -> ExpPhase.READY_TO_B
+            ExpPhase.SAMPLE_B -> ExpPhase.READY_TO_A
+            else -> return false
+        }
+        return true
+    }
+    /** User pressed "moving to B now" BEFORE acting: close the A
+     *  segment, open an excluded transition. */
+    fun beginTransition(nowMs: Long): Boolean {
+        val toB = phase == ExpPhase.READY_TO_B
+        if (!toB && phase != ExpPhase.READY_TO_A) return false
+        closeSegment(nowMs)
+        segmentStartMs = nowMs
+        phase = if (toB) ExpPhase.TRANSITION_TO_B else ExpPhase.TRANSITION_TO_A
+        events += ExpEvent(nowMs, if (toB) "מעבר ל־B" else "חזרה ל־A")
+        return true
+    }
+    /** User finished acting and things settled: close the excluded
+     *  transition, start sampling the new state. */
+    fun endTransition(nowMs: Long): Boolean {
+        val toB = phase == ExpPhase.TRANSITION_TO_B
+        if (!toB && phase != ExpPhase.TRANSITION_TO_A) return false
+        synchronized(segments) { segments += ExpSegment("X", segmentStartMs, nowMs) }
+        currentState = if (toB) "B" else "A"
+        segmentStartMs = nowMs
+        if (!toB) cycles++ // A->B->A completed
+        phase = if (toB) ExpPhase.SAMPLE_B else ExpPhase.BASELINE_A
+        events += ExpEvent(nowMs, "דגימת $currentState")
+        return true
+    }
+    /** Finish from a ready phase (after at least one full cycle for
+     *  toggle-like behaviours; the analysis enforces evidence). */
+    fun finish(nowMs: Long): Boolean {
+        if (phase != ExpPhase.READY_TO_B && phase != ExpPhase.READY_TO_A &&
+            phase != ExpPhase.BASELINE_A && phase != ExpPhase.SAMPLE_B) return false
+        closeSegment(nowMs)
+        phase = ExpPhase.DONE
+        events += ExpEvent(nowMs, "סיום")
+        return true
+    }
+    fun cancel() = reset()
+    private fun closeSegment(nowMs: Long) {
+        if (segmentStartMs > 0 && nowMs > segmentStartMs)
+            synchronized(segments) { segments += ExpSegment(currentState, segmentStartMs, nowMs) }
+    }
+    fun addSample(s: ExpSample) {
+        synchronized(samples) { if (samples.size < 30000) samples += s }
+    }
+    fun samplesSnapshot(): List<ExpSample> = synchronized(samples) { samples.toList() }
+    fun segmentsSnapshot(): List<ExpSegment> = synchronized(segments) { segments.toList() }
+}
 
 object ExperimentAnalysis {
+    const val MIN_SAMPLES_PER_SEGMENT = 3
+
     /**
-     * Rank bytes/bits by how cleanly they track event markers:
-     * stable within segments, changing across event boundaries, returning after reverse events.
+     * Rank signals by labelled A/B segments (v1.8). Transitions are
+     * excluded, a full A->B->A cycle is required, segments with too
+     * few samples are ignored, and a byte and its bits are grouped
+     * into ONE signal (the simplest representation that explains the
+     * evidence). Score is 0..1: stability 40% + change with the
+     * action 40% + return on the reverse action 20%.
      */
-    fun rank(samples: List<ExpSample>, events: List<ExpEvent>): List<RankedByte> {
-        if (events.isEmpty() || samples.isEmpty()) return emptyList()
-        val bounds = listOf(Long.MIN_VALUE) + events.map { it.tMs } + listOf(Long.MAX_VALUE)
-        val byCandidate = samples.groupBy { it.candidateId }
-        val out = mutableListOf<RankedByte>()
-        for ((cid, list) in byCandidate) {
+    fun analyze(samples: List<ExpSample>, segments: List<ExpSegment>,
+                nameA: String = "A", nameB: String = "B"): List<RankedSignal> {
+        val segs = segments.filter { it.state == "A" || it.state == "B" }
+        // Need at least A,B,A in order.
+        val states = segs.map { it.state }
+        var cyclesTotal = 0
+        for (i in 0 until states.size - 2)
+            if (states[i] == "A" && states[i + 1] == "B" && states[i + 2] == "A") cyclesTotal++
+        if (cyclesTotal == 0 || samples.isEmpty()) return emptyList()
+
+        val out = mutableListOf<RankedSignal>()
+        for ((cid, list) in samples.groupBy { it.candidateId }) {
             val sorted = list.sortedBy { it.tMs }
             val maxLen = sorted.maxOfOrNull { it.bytes.size } ?: 0
             for (bi in 0 until maxLen) {
+                // Evaluate whole byte and each bit, keep one winner per byte.
+                var best: RankedSignal? = null
                 for (bit in -1..7) {
-                    fun value(s: ExpSample): Int? {
-                        if (bi >= s.bytes.size) return null
-                        return if (bit < 0) s.bytes[bi] else (s.bytes[bi] shr bit) and 1
-                    }
-                    // segment modes + stability
-                    val segMode = mutableListOf<Int?>()
-                    var stabilitySum = 0.0; var segCount = 0
-                    for (seg in 0 until bounds.size - 1) {
-                        val vals = sorted.filter { it.tMs >= bounds[seg] && it.tMs < bounds[seg + 1] }
-                            .mapNotNull { value(it) }
-                        if (vals.isEmpty()) { segMode += null; continue }
-                        val mode = vals.groupingBy { it }.eachCount().maxByOrNull { it.value }!!
-                        segMode += mode.key
-                        stabilitySum += mode.value.toDouble() / vals.size
-                        segCount++
-                    }
-                    if (segCount < 2) continue
-                    val stability = stabilitySum / segCount
-                    if (stability < 0.6) continue // noisy / counter
-                    var changes = 0; var boundaries = 0
-                    for (seg in 1 until segMode.size) {
-                        val a = segMode[seg - 1]; val b = segMode[seg]
-                        if (a != null && b != null) { boundaries++; if (a != b) changes++ }
-                    }
-                    if (boundaries == 0 || changes == 0) continue
-                    val changeRatio = changes.toDouble() / boundaries
-                    // bonus: value returns to an earlier state (toggle behavior, e.g. door)
-                    val distinct = segMode.filterNotNull().distinct().size
-                    val toggleBonus = if (distinct == 2 && segCount >= 3) 0.25 else 0.0
-                    val score = stability * 0.5 + changeRatio * 0.5 + toggleBonus
-                    val seq = segMode.joinToString(" → ") { it?.toString() ?: "?" }
-                    out += RankedByte(
-                        cid, bi, bit, score,
-                        before = segMode.firstOrNull { it != null }?.toString() ?: "?",
-                        after = seq,
-                        note = "יציבות ${"%.0f".format(stability * 100)}% · השתנה ב־$changes/$boundaries אירועים"
-                    )
+                    val r = evaluate(cid, sorted, segs, bi, bit, cyclesTotal, nameA, nameB)
+                        ?: continue
+                    val cur = best
+                    // Prefer the simpler bit when it explains almost as well.
+                    if (cur == null || r.score > cur.score + 0.02 ||
+                        (r.bit >= 0 && cur.bit < 0 && r.score >= cur.score - 0.02)) best = r
                 }
+                best?.let { out += it }
             }
         }
-        return out.sortedByDescending { it.score }.take(30)
+        return out.sortedByDescending { it.score }.take(12)
+    }
+
+    private fun evaluate(cid: String, sorted: List<ExpSample>, segs: List<ExpSegment>,
+                         bi: Int, bit: Int, cyclesTotal: Int,
+                         nameA: String, nameB: String): RankedSignal? {
+        fun value(s: ExpSample): Int? {
+            if (bi >= s.bytes.size) return null
+            return if (bit < 0) s.bytes[bi] else (s.bytes[bi] shr bit) and 1
+        }
+        data class Seg(val state: String, val mode: Int, val stability: Double, val n: Int)
+        val usable = mutableListOf<Seg>()
+        var samplesUsed = 0
+        for (seg in segs) {
+            val vals = sorted.filter { it.tMs >= seg.startMs && it.tMs < seg.endMs }
+                .mapNotNull { value(it) }
+            if (vals.size < MIN_SAMPLES_PER_SEGMENT) continue
+            val mode = vals.groupingBy { it }.eachCount().maxByOrNull { it.value }!!
+            usable += Seg(seg.state, mode.key, mode.value.toDouble() / vals.size, vals.size)
+            samplesUsed += vals.size
+        }
+        // Still need a usable A,B,A after dropping thin segments.
+        var usableCycles = 0
+        for (i in 0 until usable.size - 2)
+            if (usable[i].state == "A" && usable[i + 1].state == "B" &&
+                usable[i + 2].state == "A") usableCycles++
+        if (usableCycles == 0) return null
+        val stability = usable.map { it.stability }.average()
+        if (stability < 0.7) return null // noisy / counter / drift
+        val aModes = usable.filter { it.state == "A" }.map { it.mode }
+        val bModes = usable.filter { it.state == "B" }.map { it.mode }
+        if (aModes.isEmpty() || bModes.isEmpty()) return null
+        val valueA = aModes.groupingBy { it }.eachCount().maxByOrNull { it.value }!!.key
+        val valueB = bModes.groupingBy { it }.eachCount().maxByOrNull { it.value }!!.key
+        if (valueA == valueB) return null
+        // Change: adjacent A<->B pairs whose modes differ as expected.
+        var pairs = 0; var changed = 0
+        for (i in 1 until usable.size) {
+            if (usable[i].state == usable[i - 1].state) continue
+            pairs++
+            val expectFrom = if (usable[i - 1].state == "A") valueA else valueB
+            val expectTo = if (usable[i].state == "A") valueA else valueB
+            if (usable[i - 1].mode == expectFrom && usable[i].mode == expectTo) changed++
+        }
+        if (pairs == 0 || changed == 0) return null
+        // Return: completed cycles where A after B is back at valueA.
+        var cyclesOk = 0
+        for (i in 0 until usable.size - 2)
+            if (usable[i].state == "A" && usable[i + 1].state == "B" &&
+                usable[i + 2].state == "A" && usable[i].mode == valueA &&
+                usable[i + 1].mode == valueB && usable[i + 2].mode == valueA) cyclesOk++
+        val changeRatio = changed.toDouble() / pairs
+        val returnRatio = if (usableCycles > 0) cyclesOk.toDouble() / usableCycles else 0.0
+        val score = (stability * 0.4 + changeRatio * 0.4 + returnRatio * 0.2)
+            .coerceIn(0.0, 1.0)
+        val evidence = "ב־$nameA הערך $valueA, ב־$nameB הערך $valueB · " +
+            "השתנה נכון ב־$changed/$pairs מעברים · חזר ל־$valueA ב־$cyclesOk/$usableCycles מחזורים · " +
+            "יציבות ${"%.0f".format(stability * 100)}% · $samplesUsed דגימות"
+        return RankedSignal(cid, bi, bit, score, valueA, valueB,
+            cyclesOk, usableCycles, samplesUsed, evidence)
+    }
+
+    /** One-sentence verdict for the result screen. */
+    fun verdict(ranked: List<RankedSignal>): String = when {
+        ranked.isEmpty() ->
+            "לא נמצא אות שעוקב אחרי הפעולה. נסה עוד מחזור, מועמדים אחרים, או מודול אחר."
+        ranked.first().score >= 0.85 && ranked.first().cyclesOk == ranked.first().cyclesTotal ->
+            "נמצא מועמד חזק — הוא השתנה עם הפעולה וחזר בכל מחזור."
+        ranked.first().score >= 0.65 ->
+            "נמצא מועמד סביר, אבל הראיות לא מלאות. אמת אותו חי לפני שמירה."
+        else -> "המועמדים חלשים. עוד מחזור אחד או שניים יכריעו."
     }
 }
 

@@ -19,7 +19,8 @@ data class Refuel(val id: Long, val at: Long, val liters: Double, val pricePerLi
 }
 data class SessionRow(val id: Long, val startedAt: Long, val endedAt: Long, val km: Double, val fuelL: Double)
 data class ScanRow(val id: Long, val at: Long, val header: String, val command: String,
-                   val classification: String, val label: String, val responseHex: String)
+                   val classification: String, val label: String, val responseHex: String,
+                   val session: String = "")
 data class CustomSensor(val id: Long, val name: String, val header: String, val command: String,
                         val formula: String, val unit: String)
 data class ExperimentRow(val id: Long, val at: Long, val name: String, val template: String,
@@ -41,7 +42,7 @@ class Store(ctx: Context) {
             shared ?: synchronized(this) { shared ?: Helper(appCtx).also { shared = it } }
     }
 
-    private class Helper(ctx: Context) : SQLiteOpenHelper(ctx, "obd.db", null, 3) {
+    private class Helper(ctx: Context) : SQLiteOpenHelper(ctx, "obd.db", null, 4) {
         override fun onConfigure(db: SQLiteDatabase) {
             super.onConfigure(db)
             try { db.enableWriteAheadLogging() } catch (_: Exception) {}
@@ -67,7 +68,7 @@ class Store(ctx: Context) {
             }
         }
         private fun createExplorerTables(db: SQLiteDatabase) {
-            db.execSQL("CREATE TABLE IF NOT EXISTS scan_results(id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, header TEXT, command TEXT, classification TEXT, label TEXT, response TEXT)")
+            db.execSQL("CREATE TABLE IF NOT EXISTS scan_results(id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, header TEXT, command TEXT, classification TEXT, label TEXT, response TEXT, session TEXT DEFAULT '')")
             db.execSQL("CREATE TABLE IF NOT EXISTS custom_sensors(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, header TEXT, command TEXT, formula TEXT, unit TEXT)")
             db.execSQL("CREATE TABLE IF NOT EXISTS experiments(id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, name TEXT, template TEXT, events TEXT, samples TEXT, result TEXT)")
         }
@@ -132,23 +133,38 @@ class Store(ctx: Context) {
     }
 
     // ---------- PID explorer ----------
-    fun saveScanResults(rows: List<ScanRow>) {
+    /** Save scan rows (called incrementally during a scan, v1.8, so a
+     *  cancelled/killed scan keeps what it found). Rows carry a session
+     *  id; only the newest 3 sessions are kept. */
+    fun saveScanResults(rows: List<ScanRow>, session: String = "") {
+        if (rows.isEmpty()) return
         val db = writableDatabase
         db.beginTransaction()
         try {
             for (r in rows) db.insert("scan_results", null, ContentValues().apply {
                 put("at", r.at); put("header", r.header); put("command", r.command)
                 put("classification", r.classification); put("label", r.label); put("response", r.responseHex)
+                put("session", session.ifEmpty { r.session })
             })
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
+        try {
+            db.execSQL(
+                "DELETE FROM scan_results WHERE session NOT IN " +
+                "(SELECT session FROM scan_results GROUP BY session ORDER BY MAX(at) DESC LIMIT 3)")
+        } catch (_: Exception) {}
     }
     fun scanResults(onlyPositive: Boolean = false, limit: Int = 2000): List<ScanRow> {
         val out = mutableListOf<ScanRow>()
         val sel = if (onlyPositive) "classification='POSITIVE'" else null
         readableDatabase.query("scan_results", null, sel, null, null, null, "at DESC, header, command", limit.toString()).use { c ->
-            while (c.moveToNext()) out += ScanRow(c.getLong(0), c.getLong(1), c.getString(2) ?: "",
-                c.getString(3) ?: "", c.getString(4) ?: "", c.getString(5) ?: "", c.getString(6) ?: "")
+            fun str(name: String): String {
+                val i = c.getColumnIndex(name); return if (i >= 0) c.getString(i) ?: "" else ""
+            }
+            while (c.moveToNext()) out += ScanRow(
+                c.getLong(c.getColumnIndexOrThrow("id")), c.getLong(c.getColumnIndexOrThrow("at")),
+                str("header"), str("command"), str("classification"), str("label"),
+                str("response"), str("session"))
         }
         return out
     }
@@ -174,11 +190,19 @@ class Store(ctx: Context) {
         return out
     }
 
-    fun saveExperiment(name: String, template: String, eventsJson: String, samplesText: String, resultText: String): Long =
-        writableDatabase.insert("experiments", null, ContentValues().apply {
+    fun saveExperiment(name: String, template: String, eventsJson: String, samplesText: String, resultText: String): Long {
+        val id = writableDatabase.insert("experiments", null, ContentValues().apply {
             put("at", System.currentTimeMillis()); put("name", name); put("template", template)
             put("events", eventsJson); put("samples", samplesText); put("result", resultText)
         })
+        // Bounded retention (v1.8): keep the newest 50 experiments.
+        try {
+            writableDatabase.execSQL(
+                "DELETE FROM experiments WHERE id NOT IN " +
+                "(SELECT id FROM experiments ORDER BY at DESC, id DESC LIMIT 50)")
+        } catch (_: Exception) {}
+        return id
+    }
     fun experiments(limit: Int = 50): List<ExperimentRow> {
         val out = mutableListOf<ExperimentRow>()
         readableDatabase.query("experiments", null, null, null, null, null, "at DESC", limit.toString()).use { c ->

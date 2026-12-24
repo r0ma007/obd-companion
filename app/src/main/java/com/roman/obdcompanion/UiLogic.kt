@@ -102,9 +102,11 @@ object UiLogic {
      * and asked for simple over precise: fixed tau=700 ms, no
      * adaptivity, so a sharp turn catches up in about two
      * seconds and compass noise mostly never reaches the map.
-     * A 1.5-degree dead band stops jitter while standing still.
-     * Shortest way round,
-     * so 350 -> 10 crosses 0, not 180.
+     * v1.8.0: no dead band at all — the single ~10 Hz draw loop
+     * advances the displayed heading in small steps, and the old
+     * dead zones (1.5 degrees here, 3 degrees + 100 ms in the UI)
+     * only fought each other and made rotation step. Shortest
+     * way round, so 350 -> 10 crosses 0, not 180.
      */
     fun smoothHeadingTimed(current: Double?, target: Double, dtMs: Long,
                            tauMs: Double = 700.0): Double {
@@ -113,27 +115,26 @@ object UiLogic {
         var diff = (t - current) % 360.0
         if (diff > 180) diff -= 360
         if (diff < -180) diff += 360
-        if (abs(diff) <= 1.5) return ((current % 360) + 360) % 360
         val dt = dtMs.coerceIn(0L, 1000L).toDouble()
         val alpha = 1.0 - exp(-dt / tauMs)
         return ((current + diff * alpha) % 360 + 360) % 360
     }
 
     /**
-     * Displayed "me" point smoothing (v1.7.2): the point that draws
-     * the marker and anchors the navigation map chases each accepted
-     * fix instead of jumping to it. GPS noise of a metre or two at
-     * parking zoom is many pixels, and recentering on every sample
-     * shook the whole rotating map (Roman, 1.7.1). Simple fixed
-     * time-based EMA, no adaptivity: a sub-metre change does not
-     * move the display at all, larger changes move only part-way
-     * per sample, and steady walking is followed with a lag of a
-     * couple of metres. Distance/bearing to the car still use the
-     * raw fix, so they stay exact.
+     * Displayed "me" point smoothing (v1.7.2, retuned v1.8.0): the
+     * point that draws the marker and anchors the navigation map
+     * chases each accepted fix instead of jumping to it. Since
+     * v1.8.0 the chase runs in the single ~10 Hz draw loop, so it
+     * interpolates between 1 Hz fixes in small steps together with
+     * the displayed heading; same fixed tau=700 ms as the heading,
+     * simple, no adaptivity. A sub-metre remainder does not move
+     * the display at all, so standing still stays still. Steady
+     * walking is followed with a lag of about a metre.
+     * Distance/bearing to the car still use the raw fix.
      */
     fun smoothDisplayPoint(currentLat: Double?, currentLon: Double?,
                            targetLat: Double, targetLon: Double,
-                           dtMs: Long, tauMs: Double = 1500.0): Pair<Double, Double> {
+                           dtMs: Long, tauMs: Double = 700.0): Pair<Double, Double> {
         if (currentLat == null || currentLon == null) return targetLat to targetLon
         val dLatM = (targetLat - currentLat) * 111_320.0
         val dLonM = (targetLon - currentLon) * 111_320.0 *
@@ -149,11 +150,30 @@ object UiLogic {
     fun validLatLon(lat: Double, lon: Double): Boolean =
         lat.isFinite() && lon.isFinite() && lat in -85.0..85.0 && lon in -180.0..180.0
 
-    /** Smallest absolute angle between two headings, 0..180. */
-    fun headingDeltaDeg(a: Double, b: Double): Double {
-        var d = kotlin.math.abs((b - a) % 360.0)
-        if (d > 180.0) d = 360.0 - d
-        return d
+    /**
+     * Navigation zoom target, continuous (v1.8.0): same geometry as
+     * ParkingLogic.navZoom (car kept on screen from the bottom
+     * anchor, clamped 14..19) but without its 0.5 bucketing, which
+     * made the map jump in half steps. The draw loop smooths the
+     * displayed zoom toward this target every tick. Constants
+     * mirror ParkingLogic (anchor 0.75, usable 0.9 of it).
+     */
+    fun navZoomContinuous(distanceM: Double, mapHeightPx: Int, lat: Double): Double {
+        if (mapHeightPx <= 0 || !distanceM.isFinite()) return 17.0
+        val usablePx = mapHeightPx * 0.75 * 0.9
+        val needMpp = (distanceM / usablePx).coerceAtLeast(0.05)
+        val zoom = kotlin.math.log2(
+            156543.03392 * cos(Math.toRadians(lat)) / needMpp)
+        return zoom.coerceIn(14.0, 19.0)
+    }
+
+    /** Displayed zoom chasing its target, same fixed tau as heading. */
+    fun smoothZoom(current: Double?, target: Double, dtMs: Long,
+                   tauMs: Double = 700.0): Double {
+        if (current == null) return target
+        val dt = dtMs.coerceIn(0L, 1000L).toDouble()
+        val alpha = 1.0 - exp(-dt / tauMs)
+        return current + (target - current) * alpha
     }
 
     /** Heading-up rotation only when moving or heading is trustworthy. */

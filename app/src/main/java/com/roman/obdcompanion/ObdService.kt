@@ -17,6 +17,68 @@ import android.os.Looper
 import androidx.core.app.NotificationCompat
 import kotlin.math.abs
 
+/**
+ * Adapter ownership lease for the PID Explorer (v1.8.0). Replaces the
+ * old boolean hold, which a crashed/closed Explorer could leave set
+ * forever (dashboard polling frozen, watchdog suppressed) and which
+ * any stale screen could clear under a newer owner.
+ *
+ * Each [acquire] mints a new generation token and supersedes the
+ * previous lease: the old token can no longer renew or release, so a
+ * dying Explorer instance cannot steal the adapter back from, or
+ * release it under, its successor. The lease expires [TTL_MS] after
+ * the last acquire/renew, so a holder that stops renewing (crash,
+ * process death of its screen, forgotten release) loses the adapter
+ * on its own and normal polling resumes. Renewing an expired lease
+ * fails — the holder must re-acquire and get a fresh token.
+ *
+ * All operations are synchronized; callers are the Explorer UI
+ * thread and the service poll thread.
+ */
+internal class ExplorerLease(
+    private val nowMs: () -> Long = System::currentTimeMillis
+) {
+    private var generation = 0L
+    private var currentToken = 0L // 0 = no lease
+    private var expiresAtMs = 0L
+
+    @Synchronized fun acquire(): Long {
+        generation++
+        if (generation == 0L) generation = 1L // never mint the "no lease" token
+        currentToken = generation
+        expiresAtMs = nowMs() + TTL_MS
+        return currentToken
+    }
+
+    /** True only for the current, unexpired token; extends from now. */
+    @Synchronized fun renew(token: Long): Boolean {
+        if (token == 0L || token != currentToken) return false
+        val now = nowMs()
+        if (now >= expiresAtMs) { clearLocked(); return false }
+        expiresAtMs = now + TTL_MS
+        return true
+    }
+
+    /** Releasing a stale token is a no-op: it must not free a newer lease. */
+    @Synchronized fun release(token: Long) {
+        if (token != 0L && token == currentToken) clearLocked()
+    }
+
+    @Synchronized fun held(): Boolean {
+        if (currentToken == 0L) return false
+        if (nowMs() >= expiresAtMs) { clearLocked(); return false }
+        return true
+    }
+
+    /** Unconditional clear (service shutdown). The generation counter
+     *  keeps advancing, so tokens minted before the clear stay stale. */
+    @Synchronized fun clear() = clearLocked()
+
+    private fun clearLocked() { currentToken = 0L; expiresAtMs = 0L }
+
+    companion object { const val TTL_MS = 90_000L }
+}
+
 class ObdService : Service() {
     companion object {
         const val ACTION_START = "com.roman.obdcompanion.SERVICE_START"
@@ -27,8 +89,22 @@ class ObdService : Service() {
         const val STALE_RESPONSE_MS = 90_000L
         @Volatile var instance: ObdService? = null
         @Volatile var requestDtcRefresh = false
-        /** PID Explorer borrows the connection: while true, dashboard polling pauses. */
-        @Volatile var explorerHold = false
+        /**
+         * PID Explorer borrows the connection under a lease (v1.8.0,
+         * see [ExplorerLease]): while held, dashboard polling pauses.
+         * The Explorer must renew well inside the 90 s TTL (e.g. every
+         * 30 s) and release with its token when done; if it dies, the
+         * lease expires and polling/watchdog resume on their own.
+         */
+        private val explorerLease = ExplorerLease()
+        /** Take (or take over) the adapter; returns the lease token. */
+        fun acquireExplorerLease(): Long = explorerLease.acquire()
+        /** Extend the lease; false = token stale/expired, re-acquire. */
+        fun renewExplorerLease(token: Long): Boolean = explorerLease.renew(token)
+        /** Give the adapter back; a stale token releases nothing. */
+        fun releaseExplorerLease(token: Long) = explorerLease.release(token)
+        /** True while a live (unexpired) Explorer lease owns the adapter. */
+        fun explorerHeld(): Boolean = explorerLease.held()
         @Volatile var activeElm: Elm? = null
         @Volatile var requestClearCodes = false
 
@@ -272,6 +348,10 @@ class ObdService : Service() {
 
     fun shutdown(reason: String = stopReason) {
         synchronized(lifecycleLock) {
+            // The adapter goes away with the service: no Explorer lease
+            // may outlive it into the next session (v1.8.0). Cleared
+            // before the early returns so every shutdown path drops it.
+            explorerLease.clear()
             if (!running && instance == null) return
             // Second stop while waiting for a parking search: the user
             // wants out now; close immediately (record already saved).
@@ -324,7 +404,6 @@ class ObdService : Service() {
             HaSender.carConnected = false
             running = false
             requestClearCodes = false; requestDtcRefresh = false
-            explorerHold = false
             LiveState.serviceRunning = false; LiveState.connected = false; LiveState.autoStopAtMs = 0
             clearLiveOnlyValues()
             LiveState.status = "המעקב הופסק"
@@ -583,7 +662,7 @@ class ObdService : Service() {
         lastGoodResponseMs = System.currentTimeMillis()
         lastSummaryMs = 0L; summarySpeedMin = null; summarySpeedMax = null
         while (isCurrent(gen) && elm.disconnectedReason == null) {
-            if (explorerHold) { // PID Explorer owns the adapter right now
+            if (explorerHeld()) { // PID Explorer owns the adapter right now
                 lastTickMs = System.currentTimeMillis()
                 lastGoodResponseMs = System.currentTimeMillis() // freeze watchdog during hold
                 Thread.sleep(300)
@@ -671,7 +750,7 @@ class ObdService : Service() {
             // Watchdog: socket open but the ECU stopped answering
             // (adapter wedged / car slept). Drop and reconnect instead
             // of showing frozen values forever.
-            if (!explorerHold && System.currentTimeMillis() - lastGoodResponseMs > STALE_RESPONSE_MS) {
+            if (!explorerHeld() && System.currentTimeMillis() - lastGoodResponseMs > STALE_RESPONSE_MS) {
                 LiveState.addLog("Watchdog: no ECU response for ${STALE_RESPONSE_MS / 1000}s — reconnecting")
                 break
             }
@@ -704,7 +783,7 @@ class ObdService : Service() {
         if (sensors.isEmpty()) return
         val values = LiveState.customValues.toMutableMap()
         for (sensor in sensors) {
-            if (explorerHold) break
+            if (explorerHeld()) break
             // Re-validate stored sensors every poll: a header/command
             // saved before validation existed (or pasted with a newline)
             // must never reach the adapter unchecked.
