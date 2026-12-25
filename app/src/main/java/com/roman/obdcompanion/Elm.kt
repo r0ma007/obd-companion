@@ -300,10 +300,12 @@ class Elm(private val transport: Transport) : Transport.Listener {
          */
         fun clusterFuelUpdate(
             fuelLiters: Double,
-            tankLiters: Double,
+            sensorFullLiters: Double,
             firstFuelThisSession: Boolean
         ): ClusterFuelUpdate = ClusterFuelUpdate(
-            pct = (fuelLiters / tankLiters * 100.0).coerceIn(0.0, 100.0),
+            // Percent of sender-full (v1.8.2): the sender saturates
+            // below tank volume, so full reading = 100%.
+            pct = (fuelLiters / sensorFullLiters * 100.0).coerceIn(0.0, 100.0),
             runRefuelCheck = firstFuelThisSession
         )
 

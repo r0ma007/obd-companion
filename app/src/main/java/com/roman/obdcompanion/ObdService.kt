@@ -364,15 +364,15 @@ class ObdService : Service() {
             // this session, never a stale/demo value. Percent derives
             // from the liters sent.
             if (!demoMode && fuelReadThisSession) {
-                val liters = LiveState.fuelLiters
-                HaSender.maybeSend(this, liters,
-                    UiLogic.fuelPct(liters, profile.tankLiters),
+                val disp = UiLogic.displayFuel(LiveState.fuelLiters,
+                    profile.tankLiters, profile.sensorFullLiters)
+                HaSender.maybeSend(this, disp?.liters, disp?.pct,
                     LiveState.odometerKm, reason = HaLogic.Reason.FINAL,
                     readingAtMs = LiveState.fuelAtMs)
                 // Fresh parked baseline for between-session refuel
                 // detection (raw, unsmoothed).
                 LiveState.fuelLitersRaw?.let {
-                    profile.lastFuelPct = (it / profile.tankLiters * 100.0).coerceIn(0.0, 100.0)
+                    profile.lastFuelPct = (it / profile.sensorFullLiters * 100.0).coerceIn(0.0, 100.0)
                 }
             }
             // Manual/external stop at standstill = parking starts now
@@ -501,9 +501,9 @@ class ObdService : Service() {
             // Adapter disconnected: final HA level (only if read this
             // session; shutdown's final send dedups against this one).
             if (fuelReadThisSession) {
-                val liters = LiveState.fuelLiters
-                HaSender.maybeSend(this, liters,
-                    UiLogic.fuelPct(liters, profile.tankLiters),
+                val disp = UiLogic.displayFuel(LiveState.fuelLiters,
+                    profile.tankLiters, profile.sensorFullLiters)
+                HaSender.maybeSend(this, disp?.liters, disp?.pct,
                     LiveState.odometerKm, reason = HaLogic.Reason.FINAL,
                     readingAtMs = LiveState.fuelAtMs)
             }
@@ -766,11 +766,12 @@ class ObdService : Service() {
      * most every 30 s here so the store is not read every poll cycle.
      */
     private fun haMaybeSend() {
-        val liters = LiveState.fuelLiters ?: return
+        val disp = UiLogic.displayFuel(LiveState.fuelLiters,
+            profile.tankLiters, profile.sensorFullLiters) ?: return
         val nowMs = System.currentTimeMillis()
         if (haSentThisConnection && nowMs - lastHaCheckMs < 30_000L) return
         lastHaCheckMs = nowMs
-        HaSender.maybeSend(this, liters, UiLogic.fuelPct(liters, profile.tankLiters),
+        HaSender.maybeSend(this, disp.liters, disp.pct,
             LiveState.odometerKm, reason = HaLogic.Reason.PERIODIC,
             readingAtMs = LiveState.fuelAtMs)
         // Even if decideSend skipped an identical value, HA already
@@ -866,7 +867,7 @@ class ObdService : Service() {
                 // other cars, this is a display-only update. Display
                 // liters/percent are smoothed (v1.3.2); the raw value
                 // is kept for the baseline and diagnostics.
-                val update = Elm.clusterFuelUpdate(fuelL, profile.tankLiters, firstFuelThisSession)
+                val update = Elm.clusterFuelUpdate(fuelL, profile.sensorFullLiters, firstFuelThisSession)
                 onFuelReading(fuelL, update.pct, updateBaseline = update.runRefuelCheck)
             }
         }
@@ -891,7 +892,7 @@ class ObdService : Service() {
         // One fuel source at a time: when the Hyundai cluster is
         // answering, standard PID 012F must not fight it in the smoother.
         if (System.currentTimeMillis() - lastClusterFuelAtMs < 60_000L) return
-        onFuelReading(pct / 100.0 * profile.tankLiters, pct,
+        onFuelReading(pct / 100.0 * profile.sensorFullLiters, pct,
             updateBaseline = firstFuelThisSession)
     }
 
@@ -910,7 +911,8 @@ class ObdService : Service() {
         val smoothed = fuelSmoother.onReading(rawLiters, LiveState.speedKmh)
         LiveState.fuelLiters = smoothed
         LiveState.fuelAtMs = System.currentTimeMillis()
-        LiveState.fuelPct = UiLogic.fuelPct(smoothed, profile.tankLiters)
+        LiveState.fuelPct = UiLogic.displayFuel(smoothed, profile.tankLiters,
+            profile.sensorFullLiters)?.pct
         if (!demoMode) {
             profile.lastFuelLiters = smoothed
             profile.lastKnownAtMs = System.currentTimeMillis()
@@ -995,7 +997,7 @@ class ObdService : Service() {
         lastSummaryMs = 0L; summarySpeedMin = null; summarySpeedMax = null
         setStatus("מצב הדגמה — נתונים מדומים")
         // Demo must not touch the real refuel baseline or counters.
-        onFuelReading(fuel / 100.0 * profile.tankLiters, fuel, updateBaseline = false)
+        onFuelReading(fuel / 100.0 * profile.sensorFullLiters, fuel, updateBaseline = false)
         while (isCurrent(gen)) {
             t += 1
             val speed = maxOf(0.0, 55 + 45 * kotlin.math.sin(t / 9.0))
@@ -1008,7 +1010,7 @@ class ObdService : Service() {
             odo += speed / 3600.0
             onOdometer(odo, "הדגמה")
             fuel = maxOf(5.0, fuel - LiveState.fuelRateLh!! / 3600.0 / profile.tankLiters * 100)
-            onFuelReading(fuel / 100.0 * profile.tankLiters, fuel, updateBaseline = false)
+            onFuelReading(fuel / 100.0 * profile.sensorFullLiters, fuel, updateBaseline = false)
             integrate()
             try {
                 val sensors = store.customSensors()

@@ -162,6 +162,55 @@ object RefuelLogic {
      * shortly after with a similar estimate is the same fill, not a
      * second refuel.
      */
+    /**
+     * Full vs partial (v1.8.2): a fill is full when the stable sender
+     * reading after it reaches the sender-full reading, allowing
+     * 1.0 sensor-liters of slack (0.5 L sender steps, slope, settling).
+     * A partial fill to near-full can misclassify; the edit dialog's
+     * מלא/חלקי toggle is the manual correction.
+     */
+    fun isFullFill(levelAfter: Double, sensorFullLiters: Double): Boolean =
+        levelAfter > 0 && sensorFullLiters > 0 &&
+            levelAfter >= sensorFullLiters - 1.0
+
+    /**
+     * Learn the sender-full reading from a full fill's stable level
+     * after (v1.8.2), cautiously: only candidates within
+     * [current-1.5, current+2.5] teach, and the stored value moves at
+     * most 0.3 L toward the candidate per full fill, rounded to 0.1.
+     * One sloped/noisy fill cannot jump the calibration; repeated
+     * full fills converge. No user action needed.
+     */
+    fun learnFullReading(current: Double, stableAfter: Double): Double {
+        if (current <= 0 || stableAfter <= 0) return current
+        if (stableAfter < current - 1.5 || stableAfter > current + 2.5) return current
+        val step = (stableAfter - current).coerceIn(-0.3, 0.3)
+        return round((current + step) * 10) / 10.0
+    }
+
+    /**
+     * True consumption, full-to-full (v1.8.2): pump liters of every
+     * fill since the previous full fill — partials in between plus
+     * the closing full — over the odometer distance between the two
+     * full fills. [recordsNewestFirst] as stored. Only actively
+     * confirmed pump liters count: an unconfirmed auto estimate in
+     * the segment makes the result not-yet-true, so null until the
+     * user corrects it. Null also before the second full fill,
+     * under 50 km, or outside a plausible 5-25 L/100.
+     */
+    fun fullToFullConsumption(recordsNewestFirst: List<Refuel>): Double? {
+        val fullIdx = recordsNewestFirst.indices.filter { recordsNewestFirst[it].full }
+        if (fullIdx.size < 2) return null
+        val close = fullIdx[0]; val open = fullIdx[1]
+        val segment = recordsNewestFirst.subList(close, open)
+        if (segment.any { !it.confirmed || it.liters <= 0 }) return null
+        val km = segmentKm(recordsNewestFirst[close].odometerKm,
+            recordsNewestFirst[open].odometerKm) ?: return null
+        if (km < 50.0) return null
+        val l100 = segment.sumOf { it.liters } / km * 100.0
+        return if (l100 in 5.0..25.0) l100 else null
+    }
+
     fun isSameFillAsManual(manualAtMs: Long, manualLiters: Double,
                            detectAtMs: Long, estLiters: Double): Boolean {
         if (manualAtMs <= 0 || manualLiters <= 0) return false
@@ -363,8 +412,10 @@ object RefuelManager {
         if (rec.confirmed || rec.levelBefore < 0) return false
         val est = (stableLevel - rec.levelBefore) * RefuelStore(ctx).estimateFactor
         if (est <= 0 || abs(est - rec.liters) < 0.25) return false
+        val full = RefuelLogic.isFullFill(stableLevel, Profile(ctx).sensorFullLiters)
         db.updateRefuel(rec.id, est, rec.pricePerLiter, total = rec.totalCost,
-            levelAfter = stableLevel)
+            levelAfter = stableLevel, full = full)
+        if (full) learnFull(ctx, stableLevel)
         LiveState.addLog("Refuel estimate refined: ~${"%.1f".format(est)}L")
         return true
     }
@@ -393,14 +444,16 @@ object RefuelManager {
         val db = Store(ctx)
         val prev = db.refuels(1).firstOrNull()
         val kmPrev = prev?.let { RefuelLogic.segmentKm(odo, it.odometerKm) } ?: 0.0
+        val full = RefuelLogic.isFullFill(levelAfter, profile.sensorFullLiters)
         val id = db.addRefuel(System.currentTimeMillis(), est, 0.0, odo, kmPrev,
             auto = true, levelBefore = baseline, levelAfter = levelAfter,
-            confirmed = false)
+            confirmed = false, full = full)
         if (id < 0) { LiveState.addLog("Refuel record insert failed — step not consumed"); return false }
         store.stableBaselineLiters = levelAfter
         odometerKm?.let { store.stableBaselineOdoKm = it }
         profile.distSinceRefuelKm = 0.0 // fallback counter only; display derives from odo
         profile.lastRefuelAt = System.currentTimeMillis()
+        if (full) learnFull(ctx, levelAfter)
         refineId = id; refineCreatedAtMs = System.currentTimeMillis()
         samples.clear(); timedSamples.clear()
         LiveState.addLog("Refuel recorded: ~${"%.1f".format(est)}L (between=$between)")
@@ -410,6 +463,16 @@ object RefuelManager {
 
     fun lastRecord(ctx: Context): Refuel? = Store(ctx).refuels(1).firstOrNull()
 
+    /** Slow sender-full learning from a full fill (see RefuelLogic). */
+    private fun learnFull(ctx: Context, stableAfter: Double) {
+        val profile = Profile(ctx)
+        val learned = RefuelLogic.learnFullReading(profile.sensorFullLiters, stableAfter)
+        if (learned != profile.sensorFullLiters) {
+            profile.sensorFullLiters = learned
+            LiveState.addLog("Sensor-full reading learned: $learned L")
+        }
+    }
+
     /**
      * Correct a record with pump liters (from notification, history,
      * or manual entry matching a fresh auto record). Actively
@@ -417,14 +480,16 @@ object RefuelManager {
      * stored as the source of truth; price-per-liter is derived.
      */
     @Synchronized
-    fun correctRecord(ctx: Context, id: Long, pumpLiters: Double, totalCost: Double): Boolean {
+    fun correctRecord(ctx: Context, id: Long, pumpLiters: Double, totalCost: Double,
+                      full: Boolean? = null): Boolean {
         if (pumpLiters <= 0) return false
         val db = Store(ctx)
         val rec = db.refuelById(id) ?: return false
         val total = if (totalCost > 0) totalCost else rec.totalCost
         db.updateRefuel(id, pumpLiters,
             RefuelLogic.perLiterFromTotal(total, pumpLiters),
-            total = total, confirmed = true)
+            total = total, confirmed = true, full = full)
+        if ((full ?: rec.full) && rec.levelAfter > 0) learnFull(ctx, rec.levelAfter)
         if (refineId == id) refineId = -1L
         cancelNotification(ctx)
         recalibrate(ctx, force = true)
@@ -454,7 +519,8 @@ object RefuelManager {
      * later detection of the same fill is suppressed.
      */
     @Synchronized
-    fun manualEntry(ctx: Context, pumpLiters: Double, totalCost: Double): Long {
+    fun manualEntry(ctx: Context, pumpLiters: Double, totalCost: Double,
+                    full: Boolean = true): Long {
         val db = Store(ctx)
         val profile = Profile(ctx)
         val store = RefuelStore(ctx)
@@ -463,7 +529,7 @@ object RefuelManager {
         if (latest != null && latest.auto && !latest.confirmed &&
             now - latest.at <= 2 * 3600_000L &&
             abs(pumpLiters - latest.liters) <= maxOf(4.0, latest.liters * 0.4)) {
-            correctRecord(ctx, latest.id, pumpLiters, totalCost)
+            correctRecord(ctx, latest.id, pumpLiters, totalCost, full = full)
             store.lastManualAtMs = now; store.lastManualLiters = pumpLiters
             return latest.id
         }
@@ -479,7 +545,8 @@ object RefuelManager {
             RefuelLogic.perLiterFromTotal(totalCost, pumpLiters), odo, kmPrev,
             auto = false, total = totalCost,
             levelBefore = levelBefore, levelAfter = levelNow ?: -1.0,
-            confirmed = true)
+            confirmed = true, full = full)
+        if (full && levelNow != null) learnFull(ctx, levelNow)
         if (levelNow != null) {
             store.stableBaselineLiters = levelNow
             if (odo > 0) store.stableBaselineOdoKm = odo

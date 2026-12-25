@@ -50,9 +50,10 @@ Action `"com.roman.obdcompanion.START_BACKGROUND"` (מירכאות במצב fx),
 (helper + אוטומציית webhook עם YAML) ב־[HOME-ASSISTANT-PLAN.md](HOME-ASSISTANT-PLAN.md).
 
 ## בנייה
-גרסה נוכחית: 1.8.1 (`versionCode 21`, 2026-12-25) — תיקון
-באג אחוז דלק (נגזר תמיד מהליטרים, מוגבל 0–100), מיכל 50
-כברירת מחדל. קודם: 1.8.0 חיפוש PID בשלבים + מפת חניה
+גרסה נוכחית: 1.8.2 (`versionCode 22`, 2026-12-25) — תצוגת
+אמת: קריאת חיישן במלא 47.2 = 50 ל׳/100%, חסר־למלא, תדלוק
+מלא/חלקי וצריכה אמיתית ממלא למלא. קודם: 1.8.1 תיקון אחוז,
+1.8.0 חיפוש PID בשלבים + מפת חניה
 בלולאת ציור אחת, 1.7.2 מיקום מוצג מוחלק, 1.7.1 סיבוב מפה חלק, 1.7.0 חבילת חניה (לכידה בכיבוי מנוע, מיצוע GPS,
 תצוגת ניווט), 1.6.5 תיקוני סקירת קוד חיצונית, 1.6.4 סיכום לוג,
 1.6.3 תיקונים וסקירת קוד,
@@ -63,7 +64,7 @@ Kotlin + Views/AppCompat + osmdroid, minSdk 26, targetSdk 36.
 חתום במפתח הקבוע המשותף (מחוץ ל־zip) כדי שעדכונים יותקנו במקום.
 בדיקות יחידה: ElmParsing/ExplorerAnalysis/ExplorerLease/FuelFilter/
 HomeAssistant/Review132/Parking/Refuel/UiLogic/LogSummary/Transport
-(JUnit 4; 115 בדיקות עברו בהרצה ישירה ב־1.8.1, executor של
+(JUnit 4; 118 בדיקות עברו בהרצה ישירה ב־1.8.2, executor של
 Gradle קורס בסביבה).
 הערה לריפו: `gradle/wrapper/gradle-wrapper.jar` הבינארי לא מועלה
 ל־GitHub דרך החיבור (קבצי טקסט בלבד); משחזרים אותו עם

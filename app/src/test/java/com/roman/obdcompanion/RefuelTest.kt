@@ -133,6 +133,38 @@ class RefuelTest {
         assertFalse(RefuelLogic.isSameFillAsManual(t0, 32.0, t0 + 2 * 24 * 3600_000, 31.0))
     }
 
+    @Test fun fullClassificationAndLearning() {
+        // Sender-full 47.2, slack 1.0: 46.5 after = full, 44 = partial.
+        assertTrue(RefuelLogic.isFullFill(47.2, 47.2))
+        assertTrue(RefuelLogic.isFullFill(46.5, 47.2))
+        assertFalse(RefuelLogic.isFullFill(44.0, 47.2))
+        assertFalse(RefuelLogic.isFullFill(-1.0, 47.2))
+        // Learning moves at most 0.3 per full fill, ignores outliers.
+        assertEquals(47.5, RefuelLogic.learnFullReading(47.2, 47.9), 0.001)
+        assertEquals(46.9, RefuelLogic.learnFullReading(47.2, 46.9), 0.001)
+        assertEquals(47.2, RefuelLogic.learnFullReading(47.2, 44.0), 0.001)
+        assertEquals(47.2, RefuelLogic.learnFullReading(47.2, 50.5), 0.001)
+    }
+
+    @Test fun fullToFullConsumptionWithPartialBetween() {
+        fun rec(odo: Double, liters: Double, full: Boolean, confirmed: Boolean = true) =
+            Refuel(0, 0, liters, 0.0, odo, 0.0, false, confirmed = confirmed, full = full)
+        // Newest first: closing full 30 L at 41500, partial 10 L,
+        // opening full at 41000. (30+10)/500*100 = 8.0.
+        val refs = listOf(rec(41500.0, 30.0, true), rec(41300.0, 10.0, false),
+            rec(41000.0, 43.73, true))
+        assertEquals(8.0, RefuelLogic.fullToFullConsumption(refs)!!, 0.001)
+        // Only one full fill yet: no true consumption.
+        assertNull(RefuelLogic.fullToFullConsumption(refs.drop(1)))
+        // Unconfirmed estimate in segment: not true yet.
+        val unconf = listOf(rec(41500.0, 30.0, true, confirmed = false),
+            rec(41000.0, 43.73, true))
+        assertNull(RefuelLogic.fullToFullConsumption(unconf))
+        // A later partial keeps the last full-to-full value.
+        val later = listOf(rec(41700.0, 12.0, false)) + refs
+        assertEquals(8.0, RefuelLogic.fullToFullConsumption(later)!!, 0.001)
+    }
+
     @Test fun estimateDisplayRoundsToHalfLiter() {
         assertEquals(23.5, RefuelLogic.roundHalf(23.4), 0.001)
         assertEquals(23.0, RefuelLogic.roundHalf(23.2), 0.001)

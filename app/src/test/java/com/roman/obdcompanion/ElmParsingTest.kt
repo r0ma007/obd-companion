@@ -96,14 +96,14 @@ class ElmParsingTest {
         // runs the existing refuel check; later reads only refresh the
         // displayed percent (in step with the liters) and must not
         // touch the refuel baseline.
-        val first = Elm.clusterFuelUpdate(29.5, tankLiters = 47.0, firstFuelThisSession = true)
-        assertEquals(29.5 / 47.0 * 100.0, first.pct, 0.001)
+        val first = Elm.clusterFuelUpdate(29.5, sensorFullLiters = 47.2, firstFuelThisSession = true)
+        assertEquals(29.5 / 47.2 * 100.0, first.pct, 0.001)
         assertTrue(first.runRefuelCheck)
-        val later = Elm.clusterFuelUpdate(27.0, tankLiters = 47.0, firstFuelThisSession = false)
-        assertEquals(27.0 / 47.0 * 100.0, later.pct, 0.001)
+        val later = Elm.clusterFuelUpdate(27.0, sensorFullLiters = 47.2, firstFuelThisSession = false)
+        assertEquals(27.0 / 47.2 * 100.0, later.pct, 0.001)
         assertTrue(!later.runRefuelCheck)
-        // Percent and liters stay consistent: pct * tank / 100 == liters.
-        assertEquals(27.0, later.pct * 47.0 / 100.0, 0.001)
+        // Percent is of sender-full (v1.8.2): pct * sensorFull / 100 == liters.
+        assertEquals(27.0, later.pct * 47.2 / 100.0, 0.001)
     }
 
     @Test

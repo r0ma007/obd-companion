@@ -432,7 +432,8 @@ class MainActivity : AppCompatActivity() {
         val now = System.currentTimeMillis()
         val known = UiLogic.lastKnown(s.fuelLiters, s.odometerKm, s.lastUpdateMs,
             profile.lastFuelLiters, profile.lastOdometerKm,
-            profile.lastKnownAtMs, s.connected || s.demo, profile.tankLiters)
+            profile.lastKnownAtMs, s.connected || s.demo, profile.tankLiters,
+            profile.sensorFullLiters)
         val agoSec = if (s.lastUpdateMs > 0) (now - s.lastUpdateMs) / 1000 else -1
         statusView.text = when {
             s.demo && s.serviceRunning -> "הדגמה פעילה — נתונים מדומים"
@@ -500,13 +501,14 @@ class MainActivity : AppCompatActivity() {
         // accumulated counter is only a no-odometer fallback.
         // Consumption: latest refuel liters over odometer segment;
         // no integration fallback (deleted in 1.6).
-        val refs = store.refuels(2)
+        val refs = store.refuels(50)
         val lastRefuel = refs.firstOrNull()
         val km = RefuelLogic.kmSinceRefuel(known.odometerKm, lastRefuel?.odometerKm,
             profile.distSinceRefuelKm)
-        val kmBetween = if (refs.size == 2)
-            RefuelLogic.segmentKm(refs[0].odometerKm, refs[1].odometerKm) else null
-        val l100 = UiLogic.consumptionL100(lastRefuel?.liters, kmBetween)
+        // True consumption, full-to-full (v1.8.2): pump liters since
+        // the previous full fill (partials included) over km between
+        // the full fills; appears after the second full fill.
+        val l100 = RefuelLogic.fullToFullConsumption(refs)
         val rangeKm = if (l100 != null && known.liters != null) known.liters / l100 * 100 else null
         cards["fuel"]?.let { c ->
             c.value.text = when {
@@ -520,8 +522,9 @@ class MainActivity : AppCompatActivity() {
                 "דלק במיכל, ${fmt(known.liters, 1)} ליטר, ${fmt(known.pct, 0)} אחוז" else "דלק במיכל, ממתין לקריאה"
             c.sub.text = listOfNotNull(
                 if (known.stale && known.atMs > 0) UiLogic.updatedText(known.atMs, now) else null,
+                known.missingLiters?.let {
+                    if (it < 0.5) "מלא" else "חסר למלא: כ־${nu(it, 0, "ל׳")}" },
                 rangeKm?.let { "טווח כ־${nu(it, 0, "ק״מ")}" },
-                if (known.pct != null && rangeKm == null) "מתוך מיכל של ${nu(profile.tankLiters, 0, "ל׳")}" else null,
                 if (known.pct == null) "ממתין לקריאת דלק מהרכב" else null
             ).joinToString(" · ")
             val pct = (known.pct ?: 0.0).coerceIn(0.0, 100.0).toFloat()
@@ -538,9 +541,11 @@ class MainActivity : AppCompatActivity() {
         cards["consumption"]?.let { c ->
             c.value.text = if (l100 != null) nu(l100, 1, "ל׳/100ק״מ") else "—"
             c.sub.text = when {
-                l100 != null -> nu(100 / l100, 1, "ק״מ לליטר")
-                lastRefuel == null -> "תופיע אחרי שני תדלוקים רשומים"
-                else -> "תופיע אחרי התדלוק הבא (${nu(km, 0, "ק״מ")} מאז תדלוק)"
+                l100 != null -> "${nu(100 / l100, 1, "ק״מ לליטר")} · ממלא למלא"
+                refs.none { it.full } -> "תופיע אחרי שני תדלוקים מלאים"
+                refs.count { it.full } < 2 ->
+                    "תופיע אחרי התדלוק המלא הבא (${nu(km, 0, "ק״מ")} מאז תדלוק)"
+                else -> "תקן ליטרים מהמשאבה כדי לחשב צריכה אמיתית"
             }
         }
         cards["odo"]?.let { c ->
@@ -856,8 +861,9 @@ class MainActivity : AppCompatActivity() {
     private fun refuelDialog() {
         val liters = input("ליטרים שתודלקו (מהמשאבה)", "")
         val price = priceField(liters.second, 0.0, 0.0)
+        val fullBox = check("תדלוק מלא (לא חלקי)", true) {}
         AlertDialog.Builder(this).setTitle("תדלוק")
-            .setView(dialogScroll(listOf(liters.first, liters.second) + price.views +
+            .setView(dialogScroll(listOf(liters.first, liters.second) + price.views + fullBox +
                 tv("תדלוק שזוהה אוטומטית לא צריך הזנה — זה רק לתדלוק שלא זוהה.", 12.5f, textSub)))
             .setPositiveButton("שמור") { _, _ ->
                 val l = liters.second.text.toString().toDoubleOrNull()
@@ -868,17 +874,17 @@ class MainActivity : AppCompatActivity() {
                 if (l > profile.tankLiters) {
                     AlertDialog.Builder(this).setTitle("הערך נראה חריג")
                         .setMessage("הזנת ${"%.1f".format(l)} ליטר במיכל של ${"%.0f".format(profile.tankLiters)}. בטוח?")
-                        .setPositiveButton("כן, שמור") { _, _ -> saveManualRefuel(l, price.totalCost(l)) }
+                        .setPositiveButton("כן, שמור") { _, _ -> saveManualRefuel(l, price.totalCost(l), fullBox.isChecked) }
                         .setNegativeButton("בטל", null).show()
                     return@setPositiveButton
                 }
-                saveManualRefuel(l, price.totalCost(l))
+                saveManualRefuel(l, price.totalCost(l), fullBox.isChecked)
             }.setNegativeButton("ביטול", null).show()
         liters.second.requestFocus()
     }
 
-    private fun saveManualRefuel(liters: Double, totalCost: Double) {
-        RefuelManager.manualEntry(this, liters, totalCost)
+    private fun saveManualRefuel(liters: Double, totalCost: Double, full: Boolean) {
+        RefuelManager.manualEntry(this, liters, totalCost, full = full)
         Toast.makeText(this, "התדלוק נשמר", Toast.LENGTH_SHORT).show(); refresh()
     }
 
@@ -889,6 +895,7 @@ class MainActivity : AppCompatActivity() {
             if (rec.confirmed) trimNum(rec.liters)
             else "%.1f".format(Locale.US, RefuelLogic.roundHalf(rec.liters)))
         val price = priceField(liters.second, rec.totalCost, rec.pricePerLiter)
+        val fullBox = check("תדלוק מלא (לא חלקי)", rec.full) {}
         val info = buildString {
             append(df.format(Date(rec.at)))
             if (rec.auto && !rec.confirmed) append(" · הערכה אוטומטית")
@@ -900,7 +907,7 @@ class MainActivity : AppCompatActivity() {
                 "נרשם תדלוק של כ־${"%.1f".format(Locale.US, RefuelLogic.roundHalf(rec.liters))} ליטר"
                 else "עריכת תדלוק")
             .setView(dialogScroll(listOf(tv(info, 13f, textSub),
-                liters.first, liters.second) + price.views))
+                liters.first, liters.second) + price.views + fullBox))
             .setPositiveButton("שמור תיקון") { _, _ ->
                 val l = liters.second.text.toString().toDoubleOrNull()
                 if (l == null || l <= 0 || l > 200) {
@@ -910,7 +917,7 @@ class MainActivity : AppCompatActivity() {
                 // Untouched price field + existing total: total paid
                 // does not change when liters are corrected.
                 val total = if (price.touched()) price.totalCost(l) else rec.totalOrDerived
-                RefuelManager.correctRecord(this, rec.id, l, total)
+                RefuelManager.correctRecord(this, rec.id, l, total, full = fullBox.isChecked)
                 Toast.makeText(this, "התדלוק תוקן", Toast.LENGTH_SHORT).show(); refresh()
             }
             .setNeutralButton("לא תדלוק — מחק") { _, _ ->
@@ -963,17 +970,16 @@ class MainActivity : AppCompatActivity() {
                 if (r.auto && !r.confirmed)
                     append("כ־${"%.1f".format(RefuelLogic.roundHalf(r.liters))} ל׳ (הערכה)")
                 else append("${trimNum(r.liters)} ל׳")
+                append(if (r.full) " · מלא" else " · חלקי")
                 if (r.totalOrDerived > 0)
                     append(" · ${"%.2f".format(r.totalOrDerived)} ₪" +
                         " (${"%.2f".format(r.pricePerLiterOrDerived)} ₪/ל׳)")
                 val segKm = refs.getOrNull(i + 1)?.let {
                     RefuelLogic.segmentKm(r.odometerKm, it.odometerKm)
                 }
-                if (segKm != null) {
-                    append(" · ${"%.0f".format(segKm)} ק״מ מהקודם")
-                    RefuelLogic.segmentConsumption(r.liters, segKm)?.let {
-                        append(" · ${"%.1f".format(it)} ל׳/100ק״מ")
-                    }
+                if (segKm != null) append(" · ${"%.0f".format(segKm)} ק״מ מהקודם")
+                if (r.full) RefuelLogic.fullToFullConsumption(refs.drop(i))?.let {
+                    append(" · צריכה ${"%.1f".format(it)} ל׳/100ק״מ")
                 }
             }
         }
@@ -1043,6 +1049,9 @@ class MainActivity : AppCompatActivity() {
         val name = input("שם הרכב", profile.vehicleName, numeric = false)
         val tank = input("נפח מיכל בליטרים (קונה דור 2: 47, דור 1: 50)",
             "%.0f".format(profile.tankLiters))
+        val sensorFull = input(
+            "קריאת חיישן במלא, בליטר (קונה: 47.2 במיכל 50; מתעדכן לבד מתדלוק מלא)",
+            "%.1f".format(Locale.US, profile.sensorFullLiters))
         val odoBase = input("קילומטראז׳ בסיס ידני (ריק = אין; רק אם הרכב לא חושף)",
             if (profile.odometerBaselineKm > 0) "%.0f".format(profile.odometerBaselineKm) else "")
         val diesel = check("דיזל (אחרת בנזין)", profile.fuelType == "diesel") {
@@ -1050,12 +1059,18 @@ class MainActivity : AppCompatActivity() {
         }
         AlertDialog.Builder(this).setTitle("הגדרות רכב")
             .setView(dialogScroll(listOf(name.first, name.second, tank.first, tank.second,
+                sensorFull.first, sensorFull.second,
                 odoBase.first, odoBase.second, diesel)))
             .setPositiveButton("שמור") { _, _ ->
                 profile.vehicleName = name.second.text.toString().ifBlank { profile.vehicleName }
                 tank.second.text.toString().toDoubleOrNull()?.let {
                     if (it in 10.0..150.0) profile.tankLiters = it
                     else Toast.makeText(this, "נפח מיכל לא סביר — לא נשמר", Toast.LENGTH_LONG).show()
+                }
+                sensorFull.second.text.toString().toDoubleOrNull()?.let {
+                    if (it in 5.0..200.0) profile.sensorFullLiters = it
+                    else Toast.makeText(this, "קריאת חיישן במלא לא סבירה — לא נשמרה",
+                        Toast.LENGTH_LONG).show()
                 }
                 val base = odoBase.second.text.toString().toDoubleOrNull() ?: -1.0
                 if (base != profile.odometerBaselineKm) {
@@ -1189,8 +1204,11 @@ class MainActivity : AppCompatActivity() {
         }
         val haTestBtn = button("שלח ערך בדיקה") {
             if (!savePastedUrl()) return@button
-            val liters = LiveState.fuelLiters ?: profile.lastFuelLiters.takeIf { it >= 0 }
-            val pct = UiLogic.fuelPct(liters, profile.tankLiters)
+            val disp = UiLogic.displayFuel(
+                LiveState.fuelLiters ?: profile.lastFuelLiters.takeIf { it >= 0 },
+                profile.tankLiters, profile.sensorFullLiters)
+            val liters = disp?.liters
+            val pct = disp?.pct
             val odo = LiveState.odometerKm ?: profile.lastOdometerKm.takeIf { it > 0 }
             haStatus.text = "שולח בדיקה…"
             HaSender.sendTest(this, liters, pct, odo) { _, msg ->

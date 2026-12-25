@@ -34,16 +34,32 @@ class UiLogicTest {
     }
 
     @Test fun fuelPctDerivedAndClamped() {
-        // 2026-12-25 bug: 47.0 L displayed as 23% after disconnect.
-        val k = UiLogic.lastKnown(null, null, 0, 47.0, 41348.0, 1000, false, 50.0)
-        assertEquals(94.0, k.pct!!, 0.001)
-        // Sender saturates ~47.2 L on a full 50 L tank: honest ~94%.
-        assertEquals(94.4, UiLogic.fuelPct(47.2, 50.0)!!, 0.001)
-        // Never over 100% even if liters exceed the profile tank.
         assertEquals(100.0, UiLogic.fuelPct(47.2, 47.0)!!, 0.001)
         assertEquals(0.0, UiLogic.fuelPct(0.0, 50.0)!!, 0.001)
         assertNull(UiLogic.fuelPct(null, 50.0))
         assertNull(UiLogic.fuelPct(10.0, 0.0))
+    }
+
+    @Test fun displayFuelSenderFullCalibration() {
+        // Roman 2026-12-25: sender reads 47.2 on a truly full 50 L
+        // tank; display must show the truth, 50 L / 100%, missing 0.
+        val full = UiLogic.displayFuel(47.2, 50.0, 47.2)!!
+        assertEquals(50.0, full.liters, 0.001)
+        assertEquals(100.0, full.pct, 0.001)
+        assertEquals(0.0, full.missingLiters, 0.001)
+        // Smoothed just under the raw full step still snaps to full.
+        assertEquals(100.0, UiLogic.displayFuel(47.0, 50.0, 47.2)!!.pct, 0.001)
+        // Half sender = half tank, missing the other half.
+        val half = UiLogic.displayFuel(23.6, 50.0, 47.2)!!
+        assertEquals(25.0, half.liters, 0.001)
+        assertEquals(50.0, half.pct, 0.001)
+        assertEquals(25.0, half.missingLiters, 0.001)
+        assertNull(UiLogic.displayFuel(null, 50.0, 47.2))
+        // Disconnected last-known uses the same truth scale.
+        val k = UiLogic.lastKnown(null, null, 0, 47.0, 41348.0, 1000, false, 50.0, 47.2)
+        assertEquals(50.0, k.liters!!, 0.001)
+        assertEquals(100.0, k.pct!!, 0.001)
+        assertEquals(0.0, k.missingLiters!!, 0.001)
     }
 
     @Test fun updatedTextRelative() {

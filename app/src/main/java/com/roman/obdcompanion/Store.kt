@@ -8,7 +8,8 @@ import android.database.sqlite.SQLiteOpenHelper
 data class Refuel(val id: Long, val at: Long, val liters: Double, val pricePerLiter: Double,
                   val odometerKm: Double, val kmSincePrev: Double, val auto: Boolean,
                   val totalCost: Double = 0.0, val levelBefore: Double = -1.0,
-                  val levelAfter: Double = -1.0, val confirmed: Boolean = false) {
+                  val levelAfter: Double = -1.0, val confirmed: Boolean = false,
+                  val full: Boolean = true) {
     /** Total paid is the source of truth (v1.6); older rows only have
      *  price-per-liter, so derive their total for display. */
     val totalOrDerived: Double
@@ -42,18 +43,24 @@ class Store(ctx: Context) {
             shared ?: synchronized(this) { shared ?: Helper(appCtx).also { shared = it } }
     }
 
-    private class Helper(ctx: Context) : SQLiteOpenHelper(ctx, "obd.db", null, 4) {
+    private class Helper(ctx: Context) : SQLiteOpenHelper(ctx, "obd.db", null, 5) {
         override fun onConfigure(db: SQLiteDatabase) {
             super.onConfigure(db)
             try { db.enableWriteAheadLogging() } catch (_: Exception) {}
         }
         override fun onCreate(db: SQLiteDatabase) {
-        db.execSQL("CREATE TABLE refuels(id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, liters REAL, price REAL, odo REAL, km_prev REAL, auto INTEGER, total REAL DEFAULT 0, level_before REAL DEFAULT -1, level_after REAL DEFAULT -1, confirmed INTEGER DEFAULT 0)")
+        db.execSQL("CREATE TABLE refuels(id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, liters REAL, price REAL, odo REAL, km_prev REAL, auto INTEGER, total REAL DEFAULT 0, level_before REAL DEFAULT -1, level_after REAL DEFAULT -1, confirmed INTEGER DEFAULT 0, full INTEGER DEFAULT 1)")
         db.execSQL("CREATE TABLE sessions(id INTEGER PRIMARY KEY AUTOINCREMENT, started INTEGER, ended INTEGER, km REAL, fuel REAL)")
         createExplorerTables(db)
     }
     override fun onUpgrade(db: SQLiteDatabase, o: Int, n: Int) {
             createExplorerTables(db)
+            if (o < 5) {
+                // v1.8.2 full/partial fills. Existing rows default to
+                // full: Roman's recorded fills were full (25/12 too).
+                try { db.execSQL("ALTER TABLE refuels ADD COLUMN full INTEGER DEFAULT 1") }
+                catch (_: Exception) {}
+            }
             if (o < 3) {
                 // v1.6 refuel simplification: total paid, gauge levels
                 // before/after, actively-confirmed flag. Existing rows
@@ -76,21 +83,23 @@ class Store(ctx: Context) {
 
     fun addRefuel(at: Long, liters: Double, price: Double, odo: Double, kmPrev: Double, auto: Boolean,
                   total: Double = 0.0, levelBefore: Double = -1.0, levelAfter: Double = -1.0,
-                  confirmed: Boolean = false): Long =
+                  confirmed: Boolean = false, full: Boolean = true): Long =
         writableDatabase.insert("refuels", null, ContentValues().apply {
             put("at", at); put("liters", liters); put("price", price); put("odo", odo)
             put("km_prev", kmPrev); put("auto", if (auto) 1 else 0)
             put("total", total); put("level_before", levelBefore)
             put("level_after", levelAfter); put("confirmed", if (confirmed) 1 else 0)
+            put("full", if (full) 1 else 0)
         })
     fun deleteRefuel(id: Long) { writableDatabase.delete("refuels", "id=?", arrayOf(id.toString())) }
     fun updateRefuel(id: Long, liters: Double, price: Double, total: Double = -1.0,
-                     confirmed: Boolean? = null, levelAfter: Double? = null) {
+                     confirmed: Boolean? = null, levelAfter: Double? = null, full: Boolean? = null) {
         writableDatabase.update("refuels", ContentValues().apply {
             put("liters", liters); put("price", price)
             if (total >= 0) put("total", total)
             confirmed?.let { put("confirmed", if (it) 1 else 0) }
             levelAfter?.let { put("level_after", it) }
+            full?.let { put("full", if (it) 1 else 0) }
         }, "id=?", arrayOf(id.toString()))
     }
     fun refuelById(id: Long): Refuel? =
@@ -116,7 +125,8 @@ class Store(ctx: Context) {
         return Refuel(lng("id"), lng("at"), dbl("liters", 0.0), dbl("price", 0.0),
             dbl("odo", 0.0), dbl("km_prev", 0.0), int("auto", 0) == 1,
             totalCost = dbl("total", 0.0), levelBefore = dbl("level_before", -1.0),
-            levelAfter = dbl("level_after", -1.0), confirmed = int("confirmed", 0) == 1)
+            levelAfter = dbl("level_after", -1.0), confirmed = int("confirmed", 0) == 1,
+            full = int("full", 1) == 1)
     }
     fun addSession(started: Long, ended: Long, km: Double, fuel: Double) {
         if (km < 0.05 && fuel < 0.01) return

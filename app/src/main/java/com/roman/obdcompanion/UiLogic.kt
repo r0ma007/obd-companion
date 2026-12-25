@@ -37,7 +37,32 @@ object UiLogic {
      * value, flagged stale so the UI can dim it and show its age.
      */
     data class Known(val liters: Double?, val pct: Double?, val odometerKm: Double?,
-                     val atMs: Long, val stale: Boolean)
+                     val atMs: Long, val stale: Boolean, val missingLiters: Double? = null)
+
+    /** Display fuel derived from a raw sender reading (v1.8.2). */
+    data class DisplayFuel(val liters: Double, val pct: Double, val missingLiters: Double)
+
+    /**
+     * Truth display (v1.8.2): the cluster sender saturates at
+     * [sensorFullLiters] (47.2) on a truly full [tankLiters] (50)
+     * tank, so percent = sensor / sensorFull and displayed liters =
+     * percent x tank. Full shows 50 L / 100%, missing-to-full is
+     * tank minus displayed. A reading within 0.6 sensor-liters of
+     * full snaps to full: the sender steps in 0.5 L and the smoothed
+     * value settles just under the raw full step, which otherwise
+     * showed 49.8 L / 100% right after a full fill. Raw sensor
+     * liters stay internal (detection/calibration), never displayed
+     * as the amount in the tank.
+     */
+    fun displayFuel(sensorLiters: Double?, tankLiters: Double,
+                    sensorFullLiters: Double): DisplayFuel? {
+        if (sensorLiters == null || !sensorLiters.isFinite()) return null
+        if (tankLiters <= 0 || sensorFullLiters <= 0) return null
+        val pct = if (sensorLiters >= sensorFullLiters - 0.6) 100.0
+            else (sensorLiters / sensorFullLiters * 100.0).coerceIn(0.0, 100.0)
+        val liters = pct / 100.0 * tankLiters
+        return DisplayFuel(liters, pct, maxOf(0.0, tankLiters - liters))
+    }
 
     /**
      * Percent is always derived from liters and tank size, clamped
@@ -45,26 +70,32 @@ object UiLogic {
      * 23% after disconnect, 2026-12-25) because saved liters updated
      * on every reading while the saved percent was the refuel
      * baseline, updated only on a session's first reading. The
-     * cluster sender also saturates near 47.2 L on a full 50 L tank,
-     * so a full tank honestly reads ~94%, never over 100%.
+     * Since v1.8.2 display/HA go through displayFuel (sender-full
+     * calibration); this plain ratio remains for generic callers.
      */
     fun fuelPct(liters: Double?, tankLiters: Double): Double? {
         if (liters == null || !liters.isFinite() || tankLiters <= 0) return null
         return (liters / tankLiters * 100.0).coerceIn(0.0, 100.0)
     }
 
+    /** [liveLiters]/[savedLiters] are raw sender liters; the returned
+     *  liters/pct/missing are display truth (see displayFuel). */
     fun lastKnown(liveLiters: Double?, liveOdo: Double?, liveAtMs: Long,
                   savedLiters: Double, savedOdo: Double, savedAtMs: Long,
-                  connected: Boolean, tankLiters: Double): Known {
-        if (connected && (liveLiters != null || liveOdo != null))
-            return Known(liveLiters, fuelPct(liveLiters, tankLiters), liveOdo,
-                liveAtMs, stale = false)
-        // Disconnected (or connected but nothing read yet): saved liters,
-        // percent derived from them — never a separately stored percent.
-        val liters = savedLiters.takeIf { it >= 0 }
-        return Known(liters, fuelPct(liters, tankLiters),
+                  connected: Boolean, tankLiters: Double,
+                  sensorFullLiters: Double = tankLiters): Known {
+        if (connected && (liveLiters != null || liveOdo != null)) {
+            val d = displayFuel(liveLiters, tankLiters, sensorFullLiters)
+            return Known(d?.liters, d?.pct, liveOdo, liveAtMs, stale = false,
+                missingLiters = d?.missingLiters)
+        }
+        // Disconnected (or connected but nothing read yet): saved sender
+        // liters, display derived from them — never a stored percent.
+        val sensor = savedLiters.takeIf { it >= 0 }
+        val d = displayFuel(sensor, tankLiters, sensorFullLiters)
+        return Known(d?.liters, d?.pct,
             savedOdo.takeIf { it > 0 }, savedAtMs,
-            stale = liters != null || savedOdo > 0)
+            stale = sensor != null || savedOdo > 0, missingLiters = d?.missingLiters)
     }
 
     /** "עודכן לפני 12 דק׳" / "עודכן אתמול 22:04" / "עודכן 18/12 08:30". */

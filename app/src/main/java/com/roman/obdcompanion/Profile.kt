@@ -13,6 +13,16 @@ class Profile(ctx: Context) {
     var tankLiters: Double
         get() = p.getFloat("tankLiters", 50f).toDouble() // Kona gen1 facelift 50 L (gen2: 47, editable)
         set(v) = p.edit().putFloat("tankLiters", v.toFloat()).apply()
+    /**
+     * Cluster sender reading (liters) on a truly full tank (v1.8.2).
+     * Roman's Kona sender saturates at 47.2 on a full 50 L tank, so
+     * display percent = sensor / this, display liters = percent x
+     * tankLiters. The gap (tank - this) is derived, never stored.
+     * Editable in vehicle settings; learned slowly from full fills.
+     */
+    var sensorFullLiters: Double
+        get() = p.getFloat("sensorFullLiters", 47.2f).toDouble()
+        set(v) = p.edit().putFloat("sensorFullLiters", v.toFloat()).apply()
     var fuelType: String // petrol | diesel
         get() = p.getString("fuelType", "petrol")!!
         set(v) = p.edit().putString("fuelType", v).apply()
