@@ -39,15 +39,31 @@ object UiLogic {
     data class Known(val liters: Double?, val pct: Double?, val odometerKm: Double?,
                      val atMs: Long, val stale: Boolean)
 
-    fun lastKnown(liveLiters: Double?, livePct: Double?, liveOdo: Double?, liveAtMs: Long,
-                  savedLiters: Double, savedPct: Double, savedOdo: Double, savedAtMs: Long,
-                  connected: Boolean): Known {
+    /**
+     * Percent is always derived from liters and tank size, clamped
+     * 0-100 (v1.8.1). A stored percent went stale (47.0 L shown as
+     * 23% after disconnect, 2026-12-25) because saved liters updated
+     * on every reading while the saved percent was the refuel
+     * baseline, updated only on a session's first reading. The
+     * cluster sender also saturates near 47.2 L on a full 50 L tank,
+     * so a full tank honestly reads ~94%, never over 100%.
+     */
+    fun fuelPct(liters: Double?, tankLiters: Double): Double? {
+        if (liters == null || !liters.isFinite() || tankLiters <= 0) return null
+        return (liters / tankLiters * 100.0).coerceIn(0.0, 100.0)
+    }
+
+    fun lastKnown(liveLiters: Double?, liveOdo: Double?, liveAtMs: Long,
+                  savedLiters: Double, savedOdo: Double, savedAtMs: Long,
+                  connected: Boolean, tankLiters: Double): Known {
         if (connected && (liveLiters != null || liveOdo != null))
-            return Known(liveLiters, livePct, liveOdo, liveAtMs, stale = false)
-        // Disconnected (or connected but nothing read yet): saved values.
+            return Known(liveLiters, fuelPct(liveLiters, tankLiters), liveOdo,
+                liveAtMs, stale = false)
+        // Disconnected (or connected but nothing read yet): saved liters,
+        // percent derived from them — never a separately stored percent.
         val liters = savedLiters.takeIf { it >= 0 }
-        val pct = savedPct.takeIf { it >= 0 }
-        return Known(liters, pct, savedOdo.takeIf { it > 0 }, savedAtMs,
+        return Known(liters, fuelPct(liters, tankLiters),
+            savedOdo.takeIf { it > 0 }, savedAtMs,
             stale = liters != null || savedOdo > 0)
     }
 

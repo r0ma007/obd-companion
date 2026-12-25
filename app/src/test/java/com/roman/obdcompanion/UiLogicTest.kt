@@ -21,14 +21,29 @@ class UiLogicTest {
     }
 
     @Test fun lastKnownDisconnected() {
-        val k = UiLogic.lastKnown(null, null, null, 0, 27.5, 59.0, 41156.0, 1000, false)
+        val k = UiLogic.lastKnown(null, null, 0, 27.5, 41156.0, 1000, false, 50.0)
         assertEquals(27.5, k.liters!!, 0.001)
+        assertEquals(55.0, k.pct!!, 0.001)
         assertEquals(41156.0, k.odometerKm!!, 0.001)
         assertTrue(k.stale)
-        val live = UiLogic.lastKnown(20.0, 43.0, 41200.0, 2000, 27.5, 59.0, 41156.0, 1000, true)
-        assertEquals(20.0, live.liters!!, 0.001); assertFalse(live.stale)
-        val none = UiLogic.lastKnown(null, null, null, 0, -1.0, -1.0, -1.0, 0, false)
-        assertNull(none.liters); assertFalse(none.stale)
+        val live = UiLogic.lastKnown(20.0, 41200.0, 2000, 27.5, 41156.0, 1000, true, 50.0)
+        assertEquals(20.0, live.liters!!, 0.001)
+        assertEquals(40.0, live.pct!!, 0.001); assertFalse(live.stale)
+        val none = UiLogic.lastKnown(null, null, 0, -1.0, -1.0, 0, false, 50.0)
+        assertNull(none.liters); assertNull(none.pct); assertFalse(none.stale)
+    }
+
+    @Test fun fuelPctDerivedAndClamped() {
+        // 2026-12-25 bug: 47.0 L displayed as 23% after disconnect.
+        val k = UiLogic.lastKnown(null, null, 0, 47.0, 41348.0, 1000, false, 50.0)
+        assertEquals(94.0, k.pct!!, 0.001)
+        // Sender saturates ~47.2 L on a full 50 L tank: honest ~94%.
+        assertEquals(94.4, UiLogic.fuelPct(47.2, 50.0)!!, 0.001)
+        // Never over 100% even if liters exceed the profile tank.
+        assertEquals(100.0, UiLogic.fuelPct(47.2, 47.0)!!, 0.001)
+        assertEquals(0.0, UiLogic.fuelPct(0.0, 50.0)!!, 0.001)
+        assertNull(UiLogic.fuelPct(null, 50.0))
+        assertNull(UiLogic.fuelPct(10.0, 0.0))
     }
 
     @Test fun updatedTextRelative() {

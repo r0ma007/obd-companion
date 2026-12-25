@@ -366,7 +366,7 @@ class ObdService : Service() {
             if (!demoMode && fuelReadThisSession) {
                 val liters = LiveState.fuelLiters
                 HaSender.maybeSend(this, liters,
-                    liters?.let { it / profile.tankLiters * 100.0 },
+                    UiLogic.fuelPct(liters, profile.tankLiters),
                     LiveState.odometerKm, reason = HaLogic.Reason.FINAL,
                     readingAtMs = LiveState.fuelAtMs)
                 // Fresh parked baseline for between-session refuel
@@ -503,7 +503,7 @@ class ObdService : Service() {
             if (fuelReadThisSession) {
                 val liters = LiveState.fuelLiters
                 HaSender.maybeSend(this, liters,
-                    liters?.let { it / profile.tankLiters * 100.0 },
+                    UiLogic.fuelPct(liters, profile.tankLiters),
                     LiveState.odometerKm, reason = HaLogic.Reason.FINAL,
                     readingAtMs = LiveState.fuelAtMs)
             }
@@ -770,7 +770,7 @@ class ObdService : Service() {
         val nowMs = System.currentTimeMillis()
         if (haSentThisConnection && nowMs - lastHaCheckMs < 30_000L) return
         lastHaCheckMs = nowMs
-        HaSender.maybeSend(this, liters, liters / profile.tankLiters * 100.0,
+        HaSender.maybeSend(this, liters, UiLogic.fuelPct(liters, profile.tankLiters),
             LiveState.odometerKm, reason = HaLogic.Reason.PERIODIC,
             readingAtMs = LiveState.fuelAtMs)
         // Even if decideSend skipped an identical value, HA already
@@ -910,7 +910,7 @@ class ObdService : Service() {
         val smoothed = fuelSmoother.onReading(rawLiters, LiveState.speedKmh)
         LiveState.fuelLiters = smoothed
         LiveState.fuelAtMs = System.currentTimeMillis()
-        LiveState.fuelPct = smoothed / profile.tankLiters * 100.0
+        LiveState.fuelPct = UiLogic.fuelPct(smoothed, profile.tankLiters)
         if (!demoMode) {
             profile.lastFuelLiters = smoothed
             profile.lastKnownAtMs = System.currentTimeMillis()

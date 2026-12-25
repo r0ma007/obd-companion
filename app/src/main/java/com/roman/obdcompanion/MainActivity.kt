@@ -430,9 +430,9 @@ class MainActivity : AppCompatActivity() {
         if (!::statusView.isInitialized) return
         val s = LiveState
         val now = System.currentTimeMillis()
-        val known = UiLogic.lastKnown(s.fuelLiters, s.fuelPct, s.odometerKm, s.lastUpdateMs,
-            profile.lastFuelLiters, profile.lastFuelPct, profile.lastOdometerKm,
-            profile.lastKnownAtMs, s.connected || s.demo)
+        val known = UiLogic.lastKnown(s.fuelLiters, s.odometerKm, s.lastUpdateMs,
+            profile.lastFuelLiters, profile.lastOdometerKm,
+            profile.lastKnownAtMs, s.connected || s.demo, profile.tankLiters)
         val agoSec = if (s.lastUpdateMs > 0) (now - s.lastUpdateMs) / 1000 else -1
         statusView.text = when {
             s.demo && s.serviceRunning -> "הדגמה פעילה — נתונים מדומים"
@@ -1190,8 +1190,7 @@ class MainActivity : AppCompatActivity() {
         val haTestBtn = button("שלח ערך בדיקה") {
             if (!savePastedUrl()) return@button
             val liters = LiveState.fuelLiters ?: profile.lastFuelLiters.takeIf { it >= 0 }
-                ?: profile.lastFuelPct.takeIf { it >= 0 }?.let { it / 100.0 * profile.tankLiters }
-            val pct = LiveState.fuelPct ?: profile.lastFuelPct.takeIf { it >= 0 }
+            val pct = UiLogic.fuelPct(liters, profile.tankLiters)
             val odo = LiveState.odometerKm ?: profile.lastOdometerKm.takeIf { it > 0 }
             haStatus.text = "שולח בדיקה…"
             HaSender.sendTest(this, liters, pct, odo) { _, msg ->

@@ -11,7 +11,7 @@ class Profile(ctx: Context) {
         get() = p.getString("vehicleName", "Hyundai Kona 2023 1.6T")!!
         set(v) = p.edit().putString("vehicleName", v).apply()
     var tankLiters: Double
-        get() = p.getFloat("tankLiters", 47f).toDouble()
+        get() = p.getFloat("tankLiters", 50f).toDouble() // Kona gen1 facelift 50 L (gen2: 47, editable)
         set(v) = p.edit().putFloat("tankLiters", v.toFloat()).apply()
     var fuelType: String // petrol | diesel
         get() = p.getString("fuelType", "petrol")!!
