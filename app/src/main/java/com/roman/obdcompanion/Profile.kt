@@ -149,4 +149,50 @@ class Profile(ctx: Context) {
     var lastRefuelAt: Long
         get() = p.getLong("lastRefuelAt", 0L)
         set(v) = p.edit().putLong("lastRefuelAt", v).apply()
+
+    // --- last-known verified status values (v1.10.0): shown dimmed
+    // on the car illustration when disconnected, with their age. ---
+    var lastOilTempC: Double
+        get() = p.getFloat("lastOilTempC", Float.NaN).toDouble()
+        set(v) = p.edit().putFloat("lastOilTempC", v.toFloat()).apply()
+    var lastInsideTempC: Double
+        get() = p.getFloat("lastInsideTempC", Float.NaN).toDouble()
+        set(v) = p.edit().putFloat("lastInsideTempC", v.toFloat()).apply()
+    var lastOutsideTempC: Double
+        get() = p.getFloat("lastOutsideTempC", Float.NaN).toDouble()
+        set(v) = p.edit().putFloat("lastOutsideTempC", v.toFloat()).apply()
+    var lastStatusAtMs: Long
+        get() = p.getLong("lastStatusAt", 0L)
+        set(v) = p.edit().putLong("lastStatusAt", v).apply()
+
+    /** Last-known TPMS wheels "psi,temp;..." FL/FR/RR/RL + when. */
+    var lastTpms: String
+        get() = p.getString("lastTpms", "")!!
+        set(v) = p.edit().putString("lastTpms", v).apply()
+    var lastTpmsAtMs: Long
+        get() = p.getLong("lastTpmsAt", 0L)
+        set(v) = p.edit().putLong("lastTpmsAt", v).apply()
+
+    var lastTpmsRaw: String
+        get() = p.getString("lastTpmsRaw", "")!!
+        set(v) = p.edit().putString("lastTpmsRaw", v).apply()
+
+    /** Last raw experimental values, label\u0001value lines + when. */
+    var lastExperimental: String
+        get() = p.getString("lastExperimental", "")!!
+        set(v) = p.edit().putString("lastExperimental", v).apply()
+    var lastExperimentalAtMs: Long
+        get() = p.getLong("lastExperimentalAt", 0L)
+        set(v) = p.edit().putLong("lastExperimentalAt", v).apply()
+
+    /** Last-known dashboard values (v1.11.0): "key=value;..." for
+     *  voltage/coolant/intake/throttle/map/baro/ambient/oilStd/load,
+     *  shown dimmed when disconnected. RPM/speed are not stored —
+     *  a stale rpm would be a lie. */
+    var lastDashboard: String
+        get() = p.getString("lastDashboard", "")!!
+        set(v) = p.edit().putString("lastDashboard", v).apply()
+    var lastDashboardAtMs: Long
+        get() = p.getLong("lastDashboardAt", 0L)
+        set(v) = p.edit().putLong("lastDashboardAt", v).apply()
 }

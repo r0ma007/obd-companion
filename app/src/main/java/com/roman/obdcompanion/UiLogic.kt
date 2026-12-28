@@ -37,7 +37,10 @@ object UiLogic {
      * value, flagged stale so the UI can dim it and show its age.
      */
     data class Known(val liters: Double?, val pct: Double?, val odometerKm: Double?,
-                     val atMs: Long, val stale: Boolean, val missingLiters: Double? = null)
+                     val atMs: Long, val stale: Boolean, val missingLiters: Double? = null,
+                     /** Smoothed sender liters behind the display value;
+                      *  shown only beside "מלא" (Roman, 2026-12-27). */
+                     val sensorLiters: Double? = null)
 
     /** Display fuel derived from a raw sender reading (v1.8.2). */
     data class DisplayFuel(val liters: Double, val pct: Double, val missingLiters: Double)
@@ -50,9 +53,9 @@ object UiLogic {
      * tank minus displayed. A reading within 0.6 sensor-liters of
      * full snaps to full: the sender steps in 0.5 L and the smoothed
      * value settles just under the raw full step, which otherwise
-     * showed 49.8 L / 100% right after a full fill. Raw sensor
-     * liters stay internal (detection/calibration), never displayed
-     * as the amount in the tank.
+     * showed 49.8 L / 100% right after a full fill. Sensor liters
+     * are internal (detection/calibration) and are shown only
+     * beside "מלא", never as the amount in the tank.
      */
     fun displayFuel(sensorLiters: Double?, tankLiters: Double,
                     sensorFullLiters: Double): DisplayFuel? {
@@ -64,19 +67,6 @@ object UiLogic {
         return DisplayFuel(liters, pct, maxOf(0.0, tankLiters - liters))
     }
 
-    /**
-     * Percent is always derived from liters and tank size, clamped
-     * 0-100 (v1.8.1). A stored percent went stale (47.0 L shown as
-     * 23% after disconnect, 2026-12-25) because saved liters updated
-     * on every reading while the saved percent was the refuel
-     * baseline, updated only on a session's first reading. The
-     * Since v1.8.2 display/HA go through displayFuel (sender-full
-     * calibration); this plain ratio remains for generic callers.
-     */
-    fun fuelPct(liters: Double?, tankLiters: Double): Double? {
-        if (liters == null || !liters.isFinite() || tankLiters <= 0) return null
-        return (liters / tankLiters * 100.0).coerceIn(0.0, 100.0)
-    }
 
     /** [liveLiters]/[savedLiters] are raw sender liters; the returned
      *  liters/pct/missing are display truth (see displayFuel). */
@@ -87,7 +77,7 @@ object UiLogic {
         if (connected && (liveLiters != null || liveOdo != null)) {
             val d = displayFuel(liveLiters, tankLiters, sensorFullLiters)
             return Known(d?.liters, d?.pct, liveOdo, liveAtMs, stale = false,
-                missingLiters = d?.missingLiters)
+                missingLiters = d?.missingLiters, sensorLiters = liveLiters)
         }
         // Disconnected (or connected but nothing read yet): saved sender
         // liters, display derived from them — never a stored percent.
@@ -95,7 +85,8 @@ object UiLogic {
         val d = displayFuel(sensor, tankLiters, sensorFullLiters)
         return Known(d?.liters, d?.pct,
             savedOdo.takeIf { it > 0 }, savedAtMs,
-            stale = sensor != null || savedOdo > 0, missingLiters = d?.missingLiters)
+            stale = sensor != null || savedOdo > 0, missingLiters = d?.missingLiters,
+            sensorLiters = sensor)
     }
 
     /** "עודכן לפני 12 דק׳" / "עודכן אתמול 22:04" / "עודכן 18/12 08:30". */

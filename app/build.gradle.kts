@@ -13,7 +13,7 @@ android {
     defaultConfig {
         applicationId = "com.roman.obdcompanion"
         minSdk = 26; targetSdk = 36
-        versionCode = 22; versionName = "1.8.2"
+        versionCode = 27; versionName = "1.11.0"
     }
     signingConfigs {
         if (hasStableSigning) create("stable") {
@@ -28,6 +28,7 @@ android {
         release { isMinifyEnabled = true; isShrinkResources = true; proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"); if (hasStableSigning) signingConfig = signingConfigs.getByName("stable") }
     }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+    testOptions { unitTests { isIncludeAndroidResources = true } }
     kotlinOptions { jvmTarget = "17" }
 }
 configurations.all {
@@ -40,4 +41,7 @@ dependencies {
     implementation("androidx.core:core:1.13.1")
     implementation("org.osmdroid:osmdroid-android:6.1.20")
     testImplementation("junit:junit:4.13.2")
+    // Screen-render tests: draw real Activities to PNGs on the JVM so
+    // the UI can be critiqued visually without a phone/emulator.
+    testImplementation("org.robolectric:robolectric:4.14.1")
 }

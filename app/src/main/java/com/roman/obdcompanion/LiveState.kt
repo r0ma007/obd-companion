@@ -37,6 +37,32 @@ object LiveState {
     /** When fuel was actually read (not any poll cycle) — HA updated_at. */
     @Volatile var fuelAtMs = 0L
     @Volatile var customValues: Map<String, String> = emptyMap()
+    /** Status tab visible: TPMS is polled only then (v1.9.1). */
+    @Volatile var statusTabVisible = false
+    @Volatile var tpmsWheels: List<TpmsWheel>? = null
+    @Volatile var tpmsRawHex = ""
+    @Volatile var tpmsAtMs = 0L
+    /** Last TPMS outcome for the status tab: "", "no_response", "sleeping". */
+    @Volatile var tpmsState = ""
+    /** Experimental candidates: label -> "value · hex" or "אין תשובה". */
+    @Volatile var statusValues: Map<String, String> = emptyMap()
+    /** Verified status values on the car illustration (v1.10.0). */
+    @Volatile var oilTempC: Double? = null
+    @Volatile var insideTempC: Double? = null
+    @Volatile var outsideTempC: Double? = null
+    @Volatile var statusVerifiedAtMs = 0L
+    /** Experimental section expanded: only then are its candidates polled. */
+    @Volatile var experimentalVisible = false
+    /** Dashboard standard PIDs (v1.11.0), polled while status tab
+     *  is visible; null = not answered / not supported on this car. */
+    @Volatile var intakeC: Double? = null
+    @Volatile var throttlePct: Double? = null
+    @Volatile var mapKpa: Double? = null
+    @Volatile var baroKpa: Double? = null
+    @Volatile var ambientC: Double? = null
+    @Volatile var oilStdC: Double? = null
+    @Volatile var engineLoadPct: Double? = null
+    @Volatile var dashboardAtMs = 0L
     val log = StringBuilder()
     private var lastLogLine = ""
     private var lastLogAtMs = 0L

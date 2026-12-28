@@ -18,7 +18,8 @@ data class Candidate(
 }
 
 object PidSafety {
-    private val allowedServices = setOf(0x01, 0x02, 0x03, 0x07, 0x09, 0x0A, 0x22, 0x3E)
+    // 0x21 = legacy Hyundai/Kia read block (e.g. ATF temp 21A0).
+    private val allowedServices = setOf(0x01, 0x02, 0x03, 0x07, 0x09, 0x0A, 0x21, 0x22, 0x3E)
     private val allowedAt = listOf(
         "ATE0", "ATE1", "ATL0", "ATL1", "ATS0", "ATS1", "ATH0", "ATH1",
         "ATSP0", "ATSP6", "ATSP7", "ATSP8", "ATSP9", "ATAT0", "ATAT1", "ATAT2",
@@ -73,7 +74,9 @@ object PidUtil {
         if (bytes.isEmpty()) return null
         val service = cmd.substring(0, 2).toIntOrNull(16) ?: return null
         return when (service) {
-            0x01, 0x02, 0x09 -> {
+            // 0x21 legacy blocks echo the PID too (61 A0 ...): payload
+            // starts after it, same Torque-letter convention as 01.
+            0x01, 0x02, 0x09, 0x21 -> {
                 if (cmd.length < 4) return null
                 val pid = cmd.substring(2, 4).toIntOrNull(16) ?: return null
                 val expect = 0x40 + service
@@ -312,7 +315,10 @@ data class RankedSignal(
     val score: Double, // 0..1, explained in evidence
     val valueA: Int, val valueB: Int,
     val cyclesOk: Int, val cyclesTotal: Int,
-    val samplesUsed: Int, val evidence: String
+    val samplesUsed: Int, val evidence: String,
+    /** Value changes INSIDE labelled segments, where nothing was
+     *  supposed to move. A real state bit: ~0. A counter decoy: many. */
+    val withinFlips: Int = 0
 ) {
     val whatHe: String get() = if (bit < 0) "בייט ${'A' + byteIndex}"
         else "בייט ${'A' + byteIndex} ביט $bit"
@@ -461,7 +467,8 @@ object ExperimentAnalysis {
             if (bi >= s.bytes.size) return null
             return if (bit < 0) s.bytes[bi] else (s.bytes[bi] shr bit) and 1
         }
-        data class Seg(val state: String, val mode: Int, val stability: Double, val n: Int)
+        data class Seg(val state: String, val mode: Int, val stability: Double,
+                       val n: Int, val flips: Int)
         val usable = mutableListOf<Seg>()
         var samplesUsed = 0
         for (seg in segs) {
@@ -469,7 +476,9 @@ object ExperimentAnalysis {
                 .mapNotNull { value(it) }
             if (vals.size < MIN_SAMPLES_PER_SEGMENT) continue
             val mode = vals.groupingBy { it }.eachCount().maxByOrNull { it.value }!!
-            usable += Seg(seg.state, mode.key, mode.value.toDouble() / vals.size, vals.size)
+            val flips = (1 until vals.size).count { vals[it] != vals[it - 1] }
+            usable += Seg(seg.state, mode.key, mode.value.toDouble() / vals.size,
+                vals.size, flips)
             samplesUsed += vals.size
         }
         // Still need a usable A,B,A after dropping thin segments.
@@ -480,6 +489,17 @@ object ExperimentAnalysis {
         if (usableCycles == 0) return null
         val stability = usable.map { it.stability }.average()
         if (stability < 0.7) return null // noisy / counter / drift
+        // v1.9 decoy gate (2026-12-27 car lesson): engine counter bits
+        // scored 0.88-0.92 with 10/10 transitions yet failed live,
+        // because they keep moving while nothing is touched. A real
+        // state bit is still inside a segment; a counter is not.
+        // Every segment must be mostly one value (>=85%: the real
+        // false positive sat at 81% with one contiguous excursion per
+        // segment), and flips stay glitch-scale (an isolated glitch
+        // is 2 flips; a counter flips far more).
+        if (usable.any { it.stability < 0.85 }) return null
+        val withinFlips = usable.sumOf { it.flips }
+        if (withinFlips > usable.size * 2) return null
         val aModes = usable.filter { it.state == "A" }.map { it.mode }
         val bModes = usable.filter { it.state == "B" }.map { it.mode }
         if (aModes.isEmpty() || bModes.isEmpty()) return null
@@ -508,9 +528,9 @@ object ExperimentAnalysis {
             .coerceIn(0.0, 1.0)
         val evidence = "ב־$nameA הערך $valueA, ב־$nameB הערך $valueB · " +
             "השתנה נכון ב־$changed/$pairs מעברים · חזר ל־$valueA ב־$cyclesOk/$usableCycles מחזורים · " +
-            "יציבות ${"%.0f".format(stability * 100)}% · $samplesUsed דגימות"
+            "יציבות ${"%.0f".format(stability * 100)}% · תנועות בתוך מצב: $withinFlips · $samplesUsed דגימות"
         return RankedSignal(cid, bi, bit, score, valueA, valueB,
-            cyclesOk, usableCycles, samplesUsed, evidence)
+            cyclesOk, usableCycles, samplesUsed, evidence, withinFlips)
     }
 
     /** One-sentence verdict for the result screen. */
@@ -522,6 +542,79 @@ object ExperimentAnalysis {
         ranked.first().score >= 0.65 ->
             "נמצא מועמד סביר, אבל הראיות לא מלאות. אמת אותו חי לפני שמירה."
         else -> "המועמדים חלשים. עוד מחזור אחד או שניים יכריעו."
+    }
+}
+
+
+/**
+ * v1.9: candidate packs by question, not one bag for everything.
+ * The 2026-12-27 door hunt sampled engine/VIN candidates for a body
+ * question; engine counters then impersonated the lock. A focused
+ * pack keeps irrelevant modules out and sampling fast. Matching is
+ * by simple Hebrew/English keywords in the search name; unknown
+ * questions get the small standard pack, never the whole bag.
+ */
+object CandidatePacks {
+    private fun byId(vararg ids: String): List<Candidate> =
+        PidUtil.presets.filter { it.id in ids }
+    val body = byId("770:22B00A", "7C6:22B00A", "7C6:22B002", "7A0:22C00B")
+    val engine = byId("7E0:22E001", "7DF:015E", "7DF:0110")
+    val tyres = byId("7A0:22C00B", "7C6:22B002")
+    val fuel = byId("7C6:22B002", "7DF:012F", "7DF:015E", "7DF:01A6")
+    val standard = PidUtil.presets.filter { it.header.isEmpty() && it.command != "0902" }
+
+    fun forQuestion(name: String): Pair<String, List<Candidate>> {
+        val n = name.lowercase()
+        fun has(vararg words: String) = words.any { n.contains(it) }
+        return when {
+            has("דלת", "נעילה", "פתיחה", "אור", "אורות", "חלון", "חגורה",
+                "מגב", "door", "lock", "light", "window") ->
+                "גוף/לוח שעונים (בלי מנוע ובלי VIN)" to body
+            has("צמיג", "לחץ אוויר", "tpms", "tyre", "tire") ->
+                "TPMS/לוח שעונים" to tyres
+            has("דלק", "מפלס", "קילומטראז", "fuel", "odometer") ->
+                "לוח שעונים/תקני" to fuel
+            has("מנוע", "שמן", "חום", "טמפרטורה", "יניקה", "גיר",
+                "engine", "oil", "temp", "gear") ->
+                "מנוע/תקני" to engine
+            else -> "תקני בלבד (כל רכב)" to standard
+        }
+    }
+}
+
+/**
+ * v1.9 mandatory live-verify challenge. Recording alone can be fooled
+ * by a counter whose period aliases with regular cycle timing (the
+ * 2026-12-27 false positives). Here the app asks for a random order
+ * of states, one at a time, and the signal must actually BE in the
+ * asked state after the user acts. Random order + human timing is
+ * what a free-running counter cannot fake. Pure logic, unit-tested;
+ * the Activity feeds it live values.
+ */
+class VerifyChallenge(private val steps: Int = 5, seed: Long = System.nanoTime()) {
+    private val random = kotlin.random.Random(seed)
+    /** Target states "A"/"B" in asked order. Repeats are allowed
+     *  (asking for the same state twice defeats alternation timing);
+     *  both states appear at least once. */
+    val sequence: List<String> = buildList {
+        repeat(steps) { add(if (random.nextBoolean()) "A" else "B") }
+        if ("A" !in this) this[random.nextInt(size)] = "A"
+        if ("B" !in this) this[random.nextInt(size)] = "B"
+    }
+    var index: Int = 0; private set
+    var failures: Int = 0; private set
+    val done: Boolean get() = index >= sequence.size
+    val passed: Boolean get() = done && failures == 0
+    fun currentTarget(): String? = sequence.getOrNull(index)
+    /** User says "I did it" and this is the live value now.
+     *  Returns true when the step matched the asked state. */
+    fun confirm(value: Int, valueA: Int, valueB: Int): Boolean {
+        val target = currentTarget() ?: return passed
+        val expected = if (target == "A") valueA else valueB
+        val ok = value == expected
+        if (!ok) failures++
+        index++
+        return ok
     }
 }
 

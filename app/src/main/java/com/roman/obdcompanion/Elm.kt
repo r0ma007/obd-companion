@@ -67,6 +67,9 @@ class Elm(private val transport: Transport) : Transport.Listener {
             if (LogSummary.txRxGate.shouldLog(clean, out, AppLog.verbose)) {
                 LiveState.addLog(">> $clean\n<< ${out.replace("\r", " ").replace("\n", " ").trim()}")
             }
+            // Raw ring buffer for the share snapshot (v1.11.0):
+            // every request/response, last ~5 minutes, VIN redacted.
+            RawObdLog.add(clean, out, System.currentTimeMillis())
             return out
         }
     }

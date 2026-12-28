@@ -85,6 +85,11 @@ class ExplorerActivity : AppCompatActivity() {
     private var cycleMsEma = 0.0
     private val coverage = mutableMapOf<String, IntArray>() // id -> [attempts, answers]
     @Volatile private var verifying = false
+    // v1.9 verify challenge state: save is gated on passing it.
+    private var challenge: VerifyChallenge? = null
+    private var challengePassedKey: String? = null
+    @Volatile private var liveVerifyValue: Int? = null
+    @Volatile private var liveVerifyAtMs: Long = 0
 
     private lateinit var statusView: TextView
     private lateinit var stepView: TextView
@@ -366,7 +371,7 @@ class ExplorerActivity : AppCompatActivity() {
         statusCard.addView(tv("⚠ בטיחות: רק כשהרכב חונה, סוויץ׳ דלוק. פקודות כתיבה/מחיקה חסומות בקוד.",
             12.5f, Color.parseColor("#CFE8E8")))
         root.addView(statusCard)
-        stepView = tv("", 13.5f, accent, bold = true)
+        stepView = tv("", 12.5f, accent, bold = true)
         root.addView(stepView)
         body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.addView(body)
@@ -383,10 +388,10 @@ class ExplorerActivity : AppCompatActivity() {
 
     private fun renderStep() {
         if (!::body.isInitialized) return
-        val names = listOf("חיבור", "מה מחפשים", "מועמדים", "הקלטה", "תוצאה")
+        val names = listOf("חיבור", "שאלה", "מועמדים", "הקלטה", "תוצאה")
         stepView.text = names.mapIndexed { i, n ->
             if (i == step.ordinal) "● $n" else n
-        }.joinToString("  ←  ")
+        }.joinToString(" ← ")
         body.removeAllViews()
         when (step) {
             Step.CONNECT -> buildConnectStep()
@@ -463,8 +468,14 @@ class ExplorerActivity : AppCompatActivity() {
         box.addView(tv("שלב 3 — מועמדים ל״$expName״", 17f, textMain, bold = true))
         box.addView(tv("מועמד הוא כתובת ששואלים שוב ושוב בזמן הפעולה. בחר מקור, ואז נבדוק מי מהם באמת עונה — מי שלא עונה מסומן ולא נכנס להקלטה.",
             13.5f, textSub))
+        val (packLabel, pack) = CandidatePacks.forQuestion(expName)
+        box.addView(button("חבילה ממוקדת לשאלה: $packLabel (${pack.size} מועמדים)", primary = true) {
+            setCandidates(pack)
+        })
+        box.addView(tv("ממוקד = פחות מודולים לא רלוונטיים ודגימה מהירה. מונים במנוע לא יתחזו לנעילה אם המנוע לא במועמדים.",
+            13f, textSub))
         if (profile.hyundaiCluster) {
-            box.addView(button("חבילת יונדאי/קיה מוכנה (חלקה לא מאומת — זה מה שבודקים)") {
+            box.addView(button("כל חבילת יונדאי/קיה (חלקה לא מאומת — זה מה שבודקים)") {
                 setCandidates(PidUtil.presets)
             })
         }
@@ -524,6 +535,15 @@ class ExplorerActivity : AppCompatActivity() {
         if (candidates.isEmpty()) {
             candidatesView.addView(tv("עדיין אין מועמדים.", 13.5f, textSub)); return
         }
+        val answering = candidates.count { probeStatus[it.id]?.first == true }
+        candidatesView.addView(tv(when {
+            probeStatus.isEmpty() ->
+                "עכשיו: לחץ ״בדוק מי עונה״ למטה."
+            answering == 0 ->
+                "אף מועמד לא עונה — נסה חבילה אחרת או סריקה."
+            else ->
+                "עכשיו: לחץ ״המשך להקלטה״ ($answering עונים)."
+        }, 15f, accent, bold = true))
         candidatesView.addView(tv("מועמדים (${candidates.size}):", 14f, textMain, bold = true))
         for (cand in candidates) {
             val st = probeStatus[cand.id]
@@ -535,8 +555,11 @@ class ExplorerActivity : AppCompatActivity() {
             val color = when { st == null -> textSub; st.first -> accent; else -> red }
             candidatesView.addView(tv("$mark  ${cand.display()}", 13.5f, color))
         }
-        if (candidates.size > 8)
-            candidatesView.addView(tv("⚠ מעל 8 מועמדים סבב הדגימה מתארך. עדיף לצמצם.", 13f, amber, bold = true))
+        // Only answering candidates are sampled; warning on the full
+        // list (incl. non-answering) confused the 2026-12-27 hunt.
+        val sampled = if (probeStatus.isEmpty()) candidates.size else answering
+        if (sampled > 8)
+            candidatesView.addView(tv("⚠ $sampled מועמדים יידגמו — סבב הדגימה מתארך. עדיף לצמצם.", 13f, amber, bold = true))
     }
 
     private fun probeCandidates() {
@@ -664,7 +687,7 @@ class ExplorerActivity : AppCompatActivity() {
         if (!requireConnected()) return
         val cands = answeringCandidates()
         if (cands.isEmpty()) { toast("אין מועמדים שעונים"); return }
-        exp.reset(); chosenRanked = 0
+        exp.reset(); chosenRanked = 0; challenge = null; challengePassedKey = null
         synchronized(coverage) { coverage.clear() }
         cycleMsEma = 0.0
         goto(Step.RECORD)
@@ -720,6 +743,7 @@ class ExplorerActivity : AppCompatActivity() {
         updateRecordUi()
     }
 
+
     private fun updateRecordUi() {
         if (step != Step.RECORD || !::recordInstruction.isInitialized) return
         val samples = exp.samplesSnapshot().size
@@ -731,7 +755,7 @@ class ExplorerActivity : AppCompatActivity() {
                 recordSecondary.visibility = View.GONE
             }
             ExpPhase.READY_TO_B -> {
-                recordInstruction.text = "מוכן. לחץ, ואז עבור ל״$nameB״."
+                recordInstruction.text = "עכשיו: לחץ על הכפתור, ואז עבור ברכב ל״$nameB״."
                 recordPrimary.text = "עובר ל״$nameB״ עכשיו"; recordPrimary.isEnabled = true
                 if (exp.cycles >= 1) {
                     recordSecondary.text = "סיים ונתח (${exp.cycles} מחזורים)"
@@ -739,7 +763,7 @@ class ExplorerActivity : AppCompatActivity() {
                 } else recordSecondary.visibility = View.GONE
             }
             ExpPhase.TRANSITION_TO_B -> {
-                recordInstruction.text = "עבור ל״$nameB״ עכשיו. כשהמצב התייצב, לחץ."
+                recordInstruction.text = "עכשיו עבור ברכב ל״$nameB״. כשהתייצב, לחץ ״סיימתי״."
                 recordPrimary.text = "סיימתי — אני ב״$nameB״"; recordPrimary.isEnabled = true
                 recordSecondary.visibility = View.GONE
             }
@@ -749,12 +773,12 @@ class ExplorerActivity : AppCompatActivity() {
                 recordSecondary.visibility = View.GONE
             }
             ExpPhase.READY_TO_A -> {
-                recordInstruction.text = "מוכן לחזרה. לחץ, ואז חזור ל״$nameA״."
+                recordInstruction.text = "עכשיו: לחץ על הכפתור, ואז חזור ברכב ל״$nameA״."
                 recordPrimary.text = "חוזר ל״$nameA״ עכשיו"; recordPrimary.isEnabled = true
                 recordSecondary.visibility = View.GONE
             }
             ExpPhase.TRANSITION_TO_A -> {
-                recordInstruction.text = "חזור ל״$nameA״ עכשיו. כשהמצב התייצב, לחץ."
+                recordInstruction.text = "עכשיו חזור ברכב ל״$nameA״. כשהתייצב, לחץ ״סיימתי״."
                 recordPrimary.text = "סיימתי — חזרתי ל״$nameA״"; recordPrimary.isEnabled = true
                 recordSecondary.visibility = View.GONE
             }
@@ -787,7 +811,7 @@ class ExplorerActivity : AppCompatActivity() {
     }
 
     private fun cancelExperiment() {
-        engineGen++; verifying = false
+        engineGen++; verifying = false; challenge = null; challengePassedKey = null
         exp.cancel(); chosenRanked = 0
         synchronized(coverage) { coverage.clear() }
         toast("הניסוי בוטל ואופס במלואו")
@@ -795,6 +819,7 @@ class ExplorerActivity : AppCompatActivity() {
     }
 
     private fun analyzeAndShow() {
+        challenge = null; challengePassedKey = null
         goto(Step.RESULT)
         Thread {
             val ranked = ExperimentAnalysis.analyze(
@@ -837,7 +862,7 @@ class ExplorerActivity : AppCompatActivity() {
                 box.addView(button(
                     "${if (chosen) "●" else "○"} ${i + 1}. ${r.candidateId} · ${r.whatHe} · ציון ${"%.2f".format(Locale.US, r.score)}\n${r.evidence}",
                     primary = chosen) {
-                    chosenRanked = i; renderStep()
+                    chosenRanked = i; challenge = null; challengePassedKey = null; renderStep()
                 })
             }
             val top = ranked[chosenRanked.coerceIn(0, ranked.lastIndex)]
@@ -845,9 +870,24 @@ class ExplorerActivity : AppCompatActivity() {
                 12.5f, textSub))
             verifyView = tv("", 15f, accent, bold = true)
             box.addView(verifyView)
-            box.addView(button(if (verifying) "עצור אימות חי" else "אמת שוב חי — עשה את הפעולה וההפוכה", primary = true) {
-                if (verifying) stopVerify() else startVerify(top)
-            })
+            val key = "${top.candidateId}|${top.byteIndex}|${top.bit}|${top.valueA}|${top.valueB}"
+            val passed = challengePassedKey == key
+            box.addView(tv(
+                if (passed) "✓ מבחן האימות עבר — אפשר לשמור."
+                else "שמירה נעולה עד מבחן אימות: האפליקציה תבקש סדר אקראי של מצבים, והאות חייב לעקוב אחרי כל בקשה. מונה שזז לבד לא יעבור את זה.",
+                13.5f, if (passed) accent else amber, bold = true))
+            if (!verifying) {
+                box.addView(button("התחל מבחן אימות (4 בקשות אקראיות)", primary = true) {
+                    startChallenge(top)
+                })
+            } else {
+                val target = challenge?.currentTarget()
+                val targetName = if (target == "B") nameB else nameA
+                box.addView(tv("בקשה ${(challenge?.index ?: 0) + 1} מתוך ${challenge?.sequence?.size ?: 4}: עכשיו עבור ברכב ל״$targetName״, ואז לחץ ״עשיתי״.",
+                    16f, textMain, bold = true))
+                box.addView(button("עשיתי — בדוק את האות", primary = true) { confirmChallenge(top) })
+                box.addView(button("בטל מבחן") { stopVerify() })
+            }
             // Save as sensor with name + value mapping.
             val sensorName = input("שם החיישן", expName)
             addInput(box, sensorName)
@@ -856,16 +896,47 @@ class ExplorerActivity : AppCompatActivity() {
             addInput(box, mapA); addInput(box, mapB)
             val unit = input("יחידה (לערך משתנה; ריק לדו־מצבי)", "")
             addInput(box, unit)
-            box.addView(button("שמור כחיישן שלי", primary = true) {
+            val saveBtn = button("שמור כחיישן שלי", primary = true) {
                 saveRankedAsSensor(top, sensorName.second.text.toString(),
                     mapA.second.text.toString(), mapB.second.text.toString(),
                     unit.second.text.toString())
-            })
+            }
+            saveBtn.isEnabled = challengePassedKey ==
+                "${top.candidateId}|${top.byteIndex}|${top.bit}|${top.valueA}|${top.valueB}"
+            box.addView(saveBtn)
         }
         box.addView(button("שתף חבילת ניתוח אחת") { sharePackage() })
         box.addView(button("ניסוי חדש (איפוס מלא)") { cancelExperiment() })
         box.addView(button("חזרה למועמדים") { stopVerify(); goto(Step.CANDIDATES) })
         body.addView(box)
+    }
+
+    private fun startChallenge(top: RankedSignal) {
+        challenge = VerifyChallenge()
+        challengePassedKey = null
+        liveVerifyValue = null
+        startVerify(top)
+    }
+
+    private fun confirmChallenge(top: RankedSignal) {
+        val ch = challenge ?: return
+        val v = liveVerifyValue
+        if (v == null || System.currentTimeMillis() - liveVerifyAtMs > 3000) {
+            toast("אין קריאה חיה טרייה מהאות — המתן רגע ונסה שוב"); return
+        }
+        val ok = ch.confirm(v, top.valueA, top.valueB)
+        if (!ch.done) {
+            toast(if (ok) "נכון ✓ ממשיכים" else "האות לא היה במצב שביקשתי ✗")
+            renderStep(); return
+        }
+        stopVerify()
+        if (ch.passed) {
+            challengePassedKey = "${top.candidateId}|${top.byteIndex}|${top.bit}|${top.valueA}|${top.valueB}"
+            toast("מבחן האימות עבר ✓ האות עוקב אחרי הפעולה")
+        } else {
+            toast("מבחן האימות נכשל (${ch.failures} טעויות) — זה כנראה מונה, לא המצב. נסה מועמד אחר")
+        }
+        renderStep()
     }
 
     private fun startVerify(top: RankedSignal) {
@@ -879,14 +950,14 @@ class ExplorerActivity : AppCompatActivity() {
         Thread {
             samplingLoop(listOf(cand), gen, intervalMs = 300) { _, payload, _, _ ->
                 val raw = payload?.let { Formula.eval(top.formula(), it) }
+                liveVerifyValue = raw?.toInt()
+                if (raw != null) liveVerifyAtMs = System.currentTimeMillis()
                 handler.post {
                     if (::verifyView.isInitialized && verifying) {
-                        verifyView.text = when {
-                            raw == null -> "אימות חי: אין תשובה כרגע"
-                            raw.toInt() == top.valueA -> "אימות חי: $nameA (ערך ${top.valueA})"
-                            raw.toInt() == top.valueB -> "אימות חי: $nameB (ערך ${top.valueB})"
-                            else -> "אימות חי: ערך אחר (${raw.toInt()}) — לא $nameA ולא $nameB"
-                        }
+                        // State hidden during the challenge: showing it
+                        // would let a free-running counter be timed.
+                        verifyView.text = if (raw == null)
+                            "אות חי: אין תשובה כרגע" else "אות חי נדגם ✓ (המצב מוסתר עד הבדיקה)"
                     }
                 }
             }
@@ -898,6 +969,10 @@ class ExplorerActivity : AppCompatActivity() {
 
     private fun saveRankedAsSensor(top: RankedSignal, name: String,
                                    mapA: String, mapB: String, unit: String) {
+        if (challengePassedKey !=
+            "${top.candidateId}|${top.byteIndex}|${top.bit}|${top.valueA}|${top.valueB}") {
+            toast("שמירה רק אחרי מבחן אימות שעבר"); return
+        }
         val cleanName = name.trim().ifEmpty { expName }
         val header = top.candidateId.substringBefore(":").let { if (it == "7DF") "" else it }
         val command = top.candidateId.substringAfter(":")

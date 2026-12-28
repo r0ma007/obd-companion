@@ -747,6 +747,31 @@ class ObdService : Service() {
             if (cycle % 10 == 3) try { pollCustomSensors(elm) } catch (e: Exception) {
                 LiveState.addLog("custom sensor poll failed: ${e.javaClass.simpleName}")
             }
+            // TPMS only while the status tab is on screen (v1.9.1):
+            // calm rate, read-only, never in demo (no fake numbers).
+            if (cycle % 10 == 7 && LiveState.statusTabVisible && !demoMode && !explorerHeld()) {
+                try { pollTpms(elm) } catch (e: Exception) {
+                    LiveState.addLog("TPMS poll failed: ${e.javaClass.simpleName}")
+                }
+                // Verified oil/climate for the car illustration (v1.10.0).
+                try { pollStatusVerified(elm) } catch (e: Exception) {
+                    LiveState.addLog("status verified poll failed: ${e.javaClass.simpleName}")
+                }
+                // Dashboard standard PIDs (v1.11.0).
+                try { pollDashboard(elm, supported) } catch (e: Exception) {
+                    LiveState.addLog("dashboard poll failed: ${e.javaClass.simpleName}")
+                }
+            }
+            // Experimental candidates only while their collapsed
+            // section is expanded (v1.10.1): six per poll cycle
+            // (~0.7 s), so one full round of all candidates
+            // finishes in seconds, not over a minute.
+            if (LiveState.experimentalVisible && !demoMode &&
+                !explorerHeld()) try {
+                pollStatusCandidates(elm, 6)
+            } catch (e: Exception) {
+                LiveState.addLog("status candidate poll failed: ${e.javaClass.simpleName}")
+            }
             // Watchdog: socket open but the ECU stopped answering
             // (adapter wedged / car slept). Drop and reconnect instead
             // of showing frozen values forever.
@@ -821,6 +846,183 @@ class ObdService : Service() {
             }
         }
         LiveState.customValues = values
+    }
+
+    /** TPMS 7A0 22C00B (v1.9.1, temporary wheel order — see Tpms.kt). */
+    private fun pollTpms(elm: Elm) {
+        var payload: List<Int>? = null
+        try {
+            elm.cmd("ATSH${Tpms.HEADER}"); elm.cmd("ATCRA7A8")
+            payload = PidUtil.payload(Tpms.COMMAND, elm.cmd(Tpms.COMMAND, 4000))
+        } catch (_: Exception) {
+            payload = null
+        } finally {
+            try { elm.cmd("ATAR"); elm.cmd("ATSH7DF") } catch (_: Exception) {}
+        }
+        val wheels = payload?.let { Tpms.decode(it) }
+        if (payload == null || wheels == null) {
+            // Keep last known values; only the state line changes.
+            LiveState.tpmsState = "no_response"
+            if (payload != null) LiveState.tpmsRawHex = PidUtil.hex(payload)
+            return
+        }
+        LiveState.tpmsRawHex = PidUtil.hex(payload)
+        profile.lastTpmsRaw = LiveState.tpmsRawHex
+        if (Tpms.allSleeping(wheels)) {
+            LiveState.tpmsState = "sleeping"
+            return
+        }
+        LiveState.tpmsWheels = wheels
+        LiveState.tpmsAtMs = System.currentTimeMillis()
+        LiveState.tpmsState = ""
+        profile.lastTpms = Tpms.encode(wheels)
+        profile.lastTpmsAtMs = LiveState.tpmsAtMs
+        markGood()
+    }
+
+    /** One read-only DID query with header/filter restore. */
+    private fun queryDid(elm: Elm, header: String, command: String,
+                         timeoutMs: Long = 4000): List<Int>? {
+        var payload: List<Int>? = null
+        try {
+            elm.cmd("ATSH$header")
+            val respId = header.toIntOrNull(16)?.plus(8)
+            if (respId != null) elm.cmd("ATCRA%03X".format(respId))
+            payload = PidUtil.payload(command, elm.cmd(command, timeoutMs))
+        } catch (_: Exception) {
+            payload = null
+        } finally {
+            try { elm.cmd("ATAR"); elm.cmd("ATSH7DF") } catch (_: Exception) {}
+        }
+        return payload
+    }
+
+    /** Verified oil + climate (v1.10.0), persisted as last-known. */
+    private fun pollStatusVerified(elm: Elm) {
+        var got = false
+        queryDid(elm, StatusPids.OIL_HEADER, StatusPids.OIL_COMMAND)
+            ?.let { StatusPids.oilTempC(it) }?.let { v ->
+                if (v in -30.0..180.0) {
+                    LiveState.oilTempC = v; profile.lastOilTempC = v; got = true
+                }
+            }
+        queryDid(elm, StatusPids.CLIMATE_HEADER, StatusPids.CLIMATE_COMMAND)
+            ?.let { StatusPids.climateC(it) }?.let { (inside, outside) ->
+                if (inside in -30.0..70.0 && outside in -40.0..60.0) {
+                    LiveState.insideTempC = inside; LiveState.outsideTempC = outside
+                    profile.lastInsideTempC = inside; profile.lastOutsideTempC = outside
+                    got = true
+                }
+            }
+        if (got) {
+            LiveState.statusVerifiedAtMs = System.currentTimeMillis()
+            profile.lastStatusAtMs = LiveState.statusVerifiedAtMs
+            markGood()
+        }
+    }
+
+    /**
+     * Dashboard standard PIDs (v1.11.0), only while the status tab
+     * is visible and only PIDs the car lists as supported (05/2F/
+     * A6/10 are absent on Roman's Kona; 5C is not in its bitmap
+     * either, so oil-std stays "—" and oil comes from 22E001).
+     * Persisted as last-known for the disconnected dashboard.
+     */
+    private fun pollDashboard(elm: Elm, supported: Set<Int>) {
+        fun pid(id: Int): List<Int>? =
+            if (supported.isEmpty() || id in supported)
+                elm.pid(id, 1500) else null
+        var got = false
+        pid(0x0F)?.firstOrNull()?.let {
+            LiveState.intakeC = it - 40.0; got = true }
+        pid(0x11)?.firstOrNull()?.let {
+            LiveState.throttlePct = it * 100.0 / 255; got = true }
+        pid(0x0B)?.firstOrNull()?.let {
+            LiveState.mapKpa = it.toDouble(); got = true }
+        pid(0x33)?.firstOrNull()?.let {
+            LiveState.baroKpa = it.toDouble(); got = true }
+        pid(0x46)?.firstOrNull()?.let {
+            LiveState.ambientC = it - 40.0; got = true }
+        pid(0x5C)?.firstOrNull()?.let {
+            LiveState.oilStdC = it - 40.0; got = true }
+        pid(0x04)?.firstOrNull()?.let {
+            LiveState.engineLoadPct = it * 100.0 / 255; got = true }
+        if (!got) return
+        LiveState.dashboardAtMs = System.currentTimeMillis()
+        val saved = mutableMapOf<String, Double>()
+        LiveState.voltage?.let { saved["voltage"] = it }
+        LiveState.coolantC?.let { saved["coolant"] = it }
+        LiveState.intakeC?.let { saved["intake"] = it }
+        LiveState.throttlePct?.let { saved["throttle"] = it }
+        LiveState.mapKpa?.let { saved["map"] = it }
+        LiveState.baroKpa?.let { saved["baro"] = it }
+        LiveState.ambientC?.let { saved["ambient"] = it }
+        LiveState.oilStdC?.let { saved["oilStd"] = it }
+        LiveState.engineLoadPct?.let { saved["load"] = it }
+        profile.lastDashboard = saved.entries.joinToString(";") {
+            "${it.key}=${"%.2f".format(java.util.Locale.US, it.value)}" }
+        profile.lastDashboardAtMs = LiveState.dashboardAtMs
+        markGood()
+    }
+
+    private var statusCandidateIdx = 0
+
+    /**
+     * Experimental candidates, [count] per poll cycle (v1.10.1).
+     * Consecutive candidates sharing a header reuse one
+     * ATSH/ATCRA setup. Standard PIDs (header 7DF) go through
+     * Elm.pid — the same functional route the dashboard uses for
+     * 015E/0167. The old path set ATCRA7E7 (7DF+8), filtering out
+     * the ECU's 7E8 reply, so every standard PID looked like
+     * "no response". Short timeout: a silent module must not stall
+     * the round.
+     */
+    private fun pollStatusCandidates(elm: Elm, count: Int) {
+        val values = LiveState.statusValues.toMutableMap()
+        var currentHeader: String? = null
+        try {
+            repeat(count) {
+                val cand = StatusPids.experimental[
+                    statusCandidateIdx % StatusPids.experimental.size]
+                statusCandidateIdx++
+                val payload: List<Int>? = try {
+                    if (cand.header == "7DF") {
+                        if (currentHeader != null) {
+                            elm.cmd("ATAR"); elm.cmd("ATSH7DF")
+                            currentHeader = null
+                        }
+                        cand.command.removePrefix("01")
+                            .toIntOrNull(16)?.let { elm.pid(it, 1200) }
+                    } else {
+                        if (currentHeader != cand.header) {
+                            elm.cmd("ATSH${cand.header}")
+                            cand.header.toIntOrNull(16)?.plus(8)?.let {
+                                elm.cmd("ATCRA%03X".format(it)) }
+                            currentHeader = cand.header
+                        }
+                        PidUtil.payload(cand.command,
+                            elm.cmd(cand.command, 1200))
+                    }
+                } catch (_: Exception) { null }
+                values[cand.label] = if (payload == null) "אין תשובה"
+                else {
+                    val decoded = cand.decode(payload)
+                    val hex = PidUtil.hex(payload.take(24)) +
+                        if (payload.size > 24) " …" else ""
+                    if (decoded != null) "$decoded · $hex" else hex
+                }
+            }
+        } finally {
+            if (currentHeader != null) try {
+                elm.cmd("ATAR"); elm.cmd("ATSH7DF")
+            } catch (_: Exception) {}
+        }
+        LiveState.statusValues = values
+        // Persist last raw values so experimental also shows last-known
+        // and share is never empty before a scan (v1.10.1).
+        profile.lastExperimental = values.entries.joinToString("\n") {
+            "${it.key}\u0001${it.value}" }
+        profile.lastExperimentalAtMs = System.currentTimeMillis()
     }
 
     private fun tryHyundaiCluster(elm: Elm, needOdo: Boolean) {

@@ -230,7 +230,7 @@ class ParkingTab(private val activity: AppCompatActivity) : SensorEventListener,
             navMode = true; lastFramedKey = ""; updateModeButtons(); refresh()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6); topMargin = dp(8) }
-            setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_center, 0, 0, 0)
+            setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.ic_center, 0, 0, 0)
             compoundDrawablePadding = dp(8)
             contentDescription = "תצוגת ניווט: אני בתחתית המפה, כיוון מבט למעלה"
         }
@@ -240,7 +240,7 @@ class ParkingTab(private val activity: AppCompatActivity) : SensorEventListener,
             updateModeButtons(); refresh()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(6); topMargin = dp(8) }
-            setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_compass, 0, 0, 0)
+            setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.ic_compass, 0, 0, 0)
             compoundDrawablePadding = dp(8)
             contentDescription = "תצוגת סקירה: אני והרכב במפה, צפון למעלה"
         }
@@ -260,7 +260,7 @@ class ParkingTab(private val activity: AppCompatActivity) : SensorEventListener,
         root.addView(card)
 
         parkBtn = button("חניתי פה", primary = true) { manualPark() }.apply {
-            setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_pin, 0, 0, 0)
+            setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.ic_pin, 0, 0, 0)
             compoundDrawablePadding = dp(8); contentDescription = "חניתי פה, שמירת מיקום חניה"
         }
         root.addView(parkBtn)
@@ -967,6 +967,12 @@ class ParkingTab(private val activity: AppCompatActivity) : SensorEventListener,
         // Navigate to the selected/last parking even after the timer
         // ended; "חניתי פה" stays to fix a location-less active record.
         parkBtn.visibility = View.VISIBLE
+        // One primary at a time: returning to the car, navigate wins;
+        // "חניתי פה" is then only a location correction.
+        parkBtn.background = rounded(if (hasActive) cardBg else teal, 14)
+        parkBtn.setTextColor(if (hasActive) accent else Color.WHITE)
+        parkBtn.compoundDrawablesRelative.filterNotNull()
+            .forEach { it.setTint(if (hasActive) accent else Color.WHITE) }
         navBtn.visibility = if (selected()?.lat != null) View.VISIBLE else View.GONE
         endBtn.visibility = if (hasActive) View.VISIBLE else View.GONE
         editBtn.visibility = if (hasActive) View.VISIBLE else View.GONE
@@ -1059,11 +1065,16 @@ class ParkingTab(private val activity: AppCompatActivity) : SensorEventListener,
                     text = "מחק"; isAllCaps = false; textSize = 13f
                     background = rounded(cardBg, 10); setTextColor(accent)
                     setOnClickListener {
-                        if (rec.active) ParkingManager.endActive(activity)
-                        store.delete(rec.id)
-                        if (selectedId == rec.id) selectedId = null
-                        ParkingManager.updatePaidNotification(activity)
-                        refresh(forceHistory = true)
+                        AlertDialog.Builder(activity).setTitle("למחוק את החניה הזו?")
+                            .setMessage(if (rec.active)
+                                "זו החניה הפעילה — המחיקה גם תסיים אותה." else "המחיקה סופית.")
+                            .setPositiveButton("מחק") { _, _ ->
+                                if (rec.active) ParkingManager.endActive(activity)
+                                store.delete(rec.id)
+                                if (selectedId == rec.id) selectedId = null
+                                ParkingManager.updatePaidNotification(activity)
+                                refresh(forceHistory = true)
+                            }.setNegativeButton("ביטול", null).show()
                     }
                 })
                 setOnClickListener {

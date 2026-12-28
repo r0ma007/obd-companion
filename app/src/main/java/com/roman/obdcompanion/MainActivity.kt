@@ -73,7 +73,32 @@ class MainActivity : AppCompatActivity() {
     private lateinit var parkingScroll: View
     private lateinit var vehicleTabBtn: Button
     private lateinit var parkingTabBtn: Button
+    private lateinit var statusTabBtn: Button
+    private lateinit var statusScroll: ScrollView
+    private lateinit var carStatusView: CarStatusView
+    private lateinit var statusStateView: TextView
+    private lateinit var tpmsRawView: TextView
+    private lateinit var statusCandView: TextView
+    private lateinit var experimentalBox: LinearLayout
+    private lateinit var experimentalBtn: Button
+    // Dashboard (v1.11.0)
+    private lateinit var fuelTankView: FuelTankView
+    private lateinit var batteryView: BatteryView
+    private val dashTiles = mutableMapOf<String, TextView>()
+    private lateinit var fuelDashText: TextView
+    private lateinit var batteryDashText: TextView
+    private lateinit var abResultView: TextView
+    private var abSnapshotA: Map<String, String>? = null
+    private val changeTracker = ChangeTracker()
+    private val highlightPalette = listOf(
+        Color.parseColor("#E8590C"), Color.parseColor("#C2255C"),
+        Color.parseColor("#1971C2"), Color.parseColor("#2B8A3E"),
+        Color.parseColor("#7048E8"), Color.parseColor("#A61E4D"))
+    private var prevExpValues: Map<String, String> = emptyMap()
+    private val expDiff = mutableMapOf<String, Pair<List<Int>, Int>>()
+    private var expNextSlot = 0
     private var parkingTabSelected = false
+    private var statusTabSelected = false
     private var cachedSensors: List<CustomSensor> = emptyList()
     private var sensorsLoadedAtMs = 0L
     private val night get() = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
@@ -128,16 +153,30 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         handler.removeCallbacks(refreshLoop); handler.post(refreshLoop)
         if (parkingTabSelected) parkingTab.onShow()
+        LiveState.statusTabVisible = statusTabSelected
     }
     override fun onPause() {
         handler.removeCallbacks(refreshLoop)
+        LiveState.statusTabVisible = false
+        LiveState.experimentalVisible = false
         if (::parkingTab.isInitialized) parkingTab.onHide()
         super.onPause()
     }
 
-    /** Two bottom tabs only (v1.4): רכב (OBD) and חניה. Opens on רכב. */
-    private fun selectTab(parking: Boolean) {
+    /**
+     * Bottom tabs: רכב (OBD), סטטוס (מצב הרכב, v1.9.1), חניה.
+     * Opens on רכב. TPMS polls only while סטטוס is visible.
+     */
+    private fun selectTab(parking: Boolean) = selectTabIndex(if (parking) 2 else 0)
+
+    private fun selectTabIndex(tab: Int) {
+        val parking = tab == 2
         parkingTabSelected = parking
+        statusTabSelected = tab == 1
+        LiveState.statusTabVisible = statusTabSelected
+        LiveState.experimentalVisible = statusTabSelected &&
+            ::experimentalBox.isInitialized &&
+            experimentalBox.visibility == View.VISIBLE
         if (parking && parkingScroll is android.widget.FrameLayout &&
             (parkingScroll as android.widget.FrameLayout).childCount == 0) {
             try {
@@ -150,14 +189,17 @@ class MainActivity : AppCompatActivity() {
                     Toast.LENGTH_LONG).show()
             }
         }
-        vehicleScroll.visibility = if (parking) View.GONE else View.VISIBLE
+        vehicleScroll.visibility = if (tab == 0) View.VISIBLE else View.GONE
+        statusScroll.visibility = if (tab == 1) View.VISIBLE else View.GONE
         parkingScroll.visibility = if (parking) View.VISIBLE else View.GONE
-        vehicleTabBtn.background = rounded(if (parking) cardBg else teal, 14)
-        vehicleTabBtn.setTextColor(if (parking) accent else Color.WHITE)
-        tintIcon(vehicleTabBtn, if (parking) accent else Color.WHITE)
-        parkingTabBtn.background = rounded(if (parking) teal else cardBg, 14)
-        parkingTabBtn.setTextColor(if (parking) Color.WHITE else accent)
-        tintIcon(parkingTabBtn, if (parking) Color.WHITE else accent)
+        fun styleTab(btn: Button, selected: Boolean) {
+            btn.background = rounded(if (selected) teal else cardBg, 14)
+            btn.setTextColor(if (selected) Color.WHITE else accent)
+            tintIcon(btn, if (selected) Color.WHITE else accent)
+        }
+        styleTab(vehicleTabBtn, tab == 0)
+        styleTab(statusTabBtn, tab == 1)
+        styleTab(parkingTabBtn, parking)
         if (parking) parkingTab.onShow() else parkingTab.onHide()
         refresh()
     }
@@ -220,7 +262,7 @@ class MainActivity : AppCompatActivity() {
         box.addView(tv(title, 13f, textSub, bold = true))
         val value = tv("—", 21f, textMain, bold = true).apply { maxLines = 1; typeface = Typeface.MONOSPACE }
         box.addView(value)
-        val sub = tv("", 12.5f, textSub).apply { maxLines = 1 }
+        val sub = tv("", 12.5f, textSub).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }
         box.addView(sub)
         return box to CardViews(value, sub)
     }
@@ -279,6 +321,7 @@ class MainActivity : AppCompatActivity() {
         val (fuelBox, fuelViews) = card("דלק במיכל")
         cards["fuel"] = fuelViews; cardBoxes["fuel"] = fuelBox
         fuelViews.value.textSize = 30f
+        fuelViews.sub.maxLines = 2 // "מלא · חיישן 47.2 ל׳ · טווח" must not clip
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             background = rounded(if (night) Color.parseColor("#2A3A3E") else Color.parseColor("#DCE8E8"), 8)
@@ -326,20 +369,22 @@ class MainActivity : AppCompatActivity() {
         }
         actionRow.addView(button("תדלקתי") { refuelDialog() }.apply {
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6); topMargin = dp(8) }
-            setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_fuel, 0, 0, 0)
+            setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.ic_fuel, 0, 0, 0)
             compoundDrawablePadding = dp(8)
         })
         actionRow.addView(button("חניתי פה") {
             selectTab(parking = true); parkingTab.manualPark()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(6); topMargin = dp(8) }
-            setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_pin, 0, 0, 0)
+            setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.ic_pin, 0, 0, 0)
             compoundDrawablePadding = dp(8)
         })
         mainBox.addView(actionRow)
 
-        moreBtn = button("עוד: הגדרות, היסטוריה, אבחון…") {
+        moreBtn = button("עוד: הגדרות, היסטוריה, אבחון… ▾") {
             moreBox.visibility = if (moreBox.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+            moreBtn.text = if (moreBox.visibility == View.VISIBLE)
+                "עוד: הגדרות, היסטוריה, אבחון… ▴" else "עוד: הגדרות, היסטוריה, אבחון… ▾"
         }
         mainBox.addView(moreBtn)
         moreBox = LinearLayout(this).apply {
@@ -348,10 +393,10 @@ class MainActivity : AppCompatActivity() {
         mainBox.addView(moreBox)
         moreBox.addView(button("הגדרות") { profileDialog() })
         moreBox.addView(button("היסטוריית תדלוקים ונסיעות") { showHistory() })
-        moreBox.addView(button("חיפוש PID — סריקה, מעקב חי וניסוי מודרך") {
+        moreBox.addView(button("חיפוש PID") {
             startActivity(Intent(this, ExplorerActivity::class.java))
         }.apply {
-            setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_search, 0, 0, 0)
+            setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.ic_search, 0, 0, 0)
             compoundDrawablePadding = dp(8)
         })
         adapterBtn = button("בחר מתאם Bluetooth / BLE") { adapterPicker() }
@@ -368,8 +413,8 @@ class MainActivity : AppCompatActivity() {
         customCard.addView(tv("החיישנים שלי (מחיפוש PID)", 13f, textSub, bold = true))
         customCard.addView(customSensorsView)
         moreBox.addView(customCard)
-        moreBox.addView(button("אבחון — נתונים נתמכים ולוג") { showDiagnostics() })
-        moreBox.addView(button("Tasker, Automate והפעלה אוטומטית — מדריך") { showTaskerHelp() })
+        moreBox.addView(button("אבחון ולוג") { showDiagnostics() })
+        moreBox.addView(button("Tasker ו־Automate — מדריך") { showTaskerHelp() })
 
         vehicleScroll = ScrollView(this).apply { setBackgroundColor(bg); addView(root) }
         parkingTab = ParkingTab(this)
@@ -377,26 +422,33 @@ class MainActivity : AppCompatActivity() {
         // app open, so a map/overlay failure cannot crash startup on
         // the vehicle tab. Placeholder until then.
         parkingScroll = android.widget.FrameLayout(this).apply { visibility = View.GONE }
+        statusScroll = buildStatusTab()
         val content = android.widget.FrameLayout(this).apply {
             addView(vehicleScroll)
+            addView(statusScroll)
             addView(parkingScroll)
             layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
         }
         vehicleTabBtn = button("רכב") { selectTab(parking = false) }.apply {
             layoutParams = LinearLayout.LayoutParams(0, dp(56), 1f).apply { marginEnd = dp(4) }
-            setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_car, 0, 0, 0)
+            setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.ic_car, 0, 0, 0)
             compoundDrawablePadding = dp(8); contentDescription = "לשונית רכב"
+        }
+        statusTabBtn = button("סטטוס") { selectTabIndex(1) }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(56), 1f)
+                .apply { marginStart = dp(4); marginEnd = dp(4) }
+            contentDescription = "לשונית סטטוס"
         }
         parkingTabBtn = button("חניה") { selectTab(parking = true) }.apply {
             layoutParams = LinearLayout.LayoutParams(0, dp(56), 1f).apply { marginStart = dp(4) }
-            setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_parking, 0, 0, 0)
+            setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.ic_parking, 0, 0, 0)
             compoundDrawablePadding = dp(8); contentDescription = "לשונית חניה"
         }
         val tabBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(bg)
             setPadding(dp(12), dp(6), dp(12), dp(10))
-            addView(vehicleTabBtn); addView(parkingTabBtn)
+            addView(vehicleTabBtn); addView(statusTabBtn); addView(parkingTabBtn)
         }
         val outer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setBackgroundColor(bg)
@@ -419,6 +471,585 @@ class MainActivity : AppCompatActivity() {
         selectTab(parking = false)
     }
 
+    /**
+     * Status tab (v1.10.0): verified data on a light-blue Kona
+     * illustration (Roman, like the cluster tyre screen); everything
+     * unverified is collapsed under "ניסיוני" and polled only then.
+     */
+    private fun buildStatusTab(): ScrollView {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(16))
+        }
+        root.addView(tv("מצב הרכב", 26f, textMain, bold = true))
+        statusStateView = tv("", 13.5f, textSub)
+        root.addView(statusStateView)
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; background = rounded(cardBg)
+            setPadding(dp(8), dp(6), dp(8), dp(6)); elevation = dp(2).toFloat()
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) }
+        }
+        carStatusView = CarStatusView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, dp(470))
+            textMain = this@MainActivity.textMain
+            textSub = this@MainActivity.textSub
+            accent = this@MainActivity.accent
+            contentDescription = "איור קונה כחולה עם לחצי גלגלים, טמפרטורות, דלק וקילומטראז׳"
+        }
+        card.addView(carStatusView)
+        root.addView(card)
+        buildDashboardCards(root)
+        // Share/copy the whole status as text+JSON (v1.10.1, Roman:
+        // "צריך דרך לשתף את זה ולא בצילום מסך").
+        root.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(-1, -2)
+                .apply { topMargin = dp(12) }
+            addView(Button(this@MainActivity).apply {
+                text = "שתף תמונת מצב"
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                setOnClickListener { shareStatusSnapshot() }
+            })
+            addView(Button(this@MainActivity).apply {
+                text = "העתק"
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                    .apply { marginStart = dp(8) }
+                setOnClickListener { copyStatusSnapshot() }
+            })
+        })
+        experimentalBtn = Button(this).apply {
+            text = "ניסיוני — מועמדים לבדיקה ▾"
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) }
+            setOnClickListener {
+                val open = experimentalBox.visibility != View.VISIBLE
+                experimentalBox.visibility = if (open) View.VISIBLE else View.GONE
+                LiveState.experimentalVisible = open && statusTabSelected
+                text = if (open) "ניסיוני — מועמדים לבדיקה ▴"
+                    else "ניסיוני — מועמדים לבדיקה ▾"
+            }
+        }
+        root.addView(experimentalBtn)
+        experimentalBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; visibility = View.GONE
+        }
+        // Guided A/B recheck (v1.11.0): snapshot, change ONE thing
+        // in the car, snapshot again, see which bytes moved.
+        val abCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; background = rounded(cardBg)
+            setPadding(dp(14), dp(12), dp(14), dp(12)); elevation = dp(2).toFloat()
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) }
+        }
+        abCard.addView(tv("בדיקה מודרכת A/B: צלם מצב, שנה דבר אחד ברכב " +
+            "(אורות / הילוך / דלת / חגורה / בלם / מזגן), צלם שוב — " +
+            "ויוצגו רק הבייטים שזזו.", 13f, textSub, bold = true))
+        abCard.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) }
+            addView(Button(this@MainActivity).apply {
+                text = "צלם מצב A"
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                setOnClickListener {
+                    abSnapshotA = currentExpValues()
+                    abResultView.text = "מצב A נשמר. עכשיו שנה דבר אחד ברכב, " +
+                        "חכה לסבב סריקה, ולחץ צלם מצב B."
+                }
+            })
+            addView(Button(this@MainActivity).apply {
+                text = "צלם מצב B והשווה"
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                    .apply { marginStart = dp(8) }
+                setOnClickListener {
+                    val a = abSnapshotA
+                    if (a == null) {
+                        abResultView.text = "קודם צלם מצב A."
+                    } else {
+                        val diffs = StatusPids.compareSnapshots(
+                            a, currentExpValues())
+                        abResultView.text = if (diffs.isEmpty())
+                            "אין שינוי באף מועמד בין A ל־B."
+                        else diffs.joinToString("\n") { d ->
+                            "${d.label} (${d.header} ${d.command}):\n" +
+                                d.changes.joinToString("\n") { "  $it" }
+                        }
+                    }
+                }
+            })
+        })
+        abResultView = tv("", 13.5f, textMain).apply {
+            setPadding(0, dp(8), 0, 0)
+        }
+        abCard.addView(abResultView)
+        experimentalBox.addView(abCard)
+        val candCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; background = rounded(cardBg)
+            setPadding(dp(14), dp(12), dp(14), dp(12)); elevation = dp(2).toFloat()
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) }
+        }
+        candCard.addView(tv("מועמדים לא מאומתים — ערך גולמי + עונה/לא עונה. " +
+            "הדגימה רצה רק כשהחלק הזה פתוח.", 13f, textSub, bold = true))
+        statusCandView = tv("—", 14f, textMain)
+        candCard.addView(statusCandView)
+        candCard.addView(tv("תשובה גולמית TPMS ‏7A0 22C00B:", 13f, textSub, bold = true).apply {
+            setPadding(0, dp(10), 0, 0)
+        })
+        tpmsRawView = tv("—", 13f, textMain).apply {
+            typeface = android.graphics.Typeface.MONOSPACE
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
+        }
+        candCard.addView(tpmsRawView)
+        experimentalBox.addView(candCard)
+        root.addView(experimentalBox)
+        root.addView(tv("חיישני הגלגלים ישנים כשהרכב עומד; אחרי נסיעה קצרה הערכים מתעוררים. " +
+            "הקריאה מתבצעת רק כשלשונית זו גלויה.", 12.5f, textSub).apply {
+            setPadding(0, dp(10), 0, 0)
+        })
+        return ScrollView(this).apply {
+            setBackgroundColor(bg); visibility = View.GONE; addView(root)
+        }
+    }
+
+    private fun currentExpValues(): Map<String, String> =
+        StatusPids.mergeValues(LiveState.statusValues,
+            StatusPids.parsePersisted(profile.lastExperimental))
+
+    private fun dashCard(root: LinearLayout, title: String): LinearLayout {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; background = rounded(cardBg)
+            setPadding(dp(14), dp(12), dp(14), dp(12)); elevation = dp(2).toFloat()
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) }
+        }
+        card.addView(tv(title, 15f, textMain, bold = true))
+        root.addView(card)
+        return card
+    }
+
+    private fun dashTileRow(card: LinearLayout,
+                            tiles: List<Pair<String, String>>) {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) }
+        }
+        for ((key, label) in tiles) {
+            val col = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+            }
+            col.addView(tv(label, 12f, textSub, bold = true))
+            val value = tv("—", 18f, textMain, bold = true)
+            col.addView(value)
+            dashTiles[key] = value
+            row.addView(col)
+        }
+        card.addView(row)
+    }
+
+    /**
+     * Dashboard cards under the car illustration (v1.11.0, Roman:
+     * engine data, fuel tank illustration, battery illustration).
+     * Changing values are colored, a different color each change.
+     */
+    private fun buildDashboardCards(root: LinearLayout) {
+        val engine = dashCard(root, "מנוע")
+        dashTileRow(engine, listOf(
+            "rpm" to "סל״ד", "speed" to "מהירות", "coolant" to "נוזל קירור"))
+        dashTileRow(engine, listOf(
+            "oil" to "שמן מנוע", "intake" to "אוויר יניקה", "ambient" to "טמפ׳ סביבה"))
+        dashTileRow(engine, listOf(
+            "throttle" to "מצערת", "load" to "עומס מנוע", "boost" to "גדישה"))
+        dashTileRow(engine, listOf(
+            "map" to "MAP", "baro" to "ברומטרי", "fuelRate" to "קצב דלק"))
+
+        val fuel = dashCard(root, "דלק")
+        fuel.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) }
+            fuelTankView = FuelTankView(this@MainActivity).apply {
+                layoutParams = LinearLayout.LayoutParams(0, dp(150), 1f)
+                textMain = this@MainActivity.textMain
+                accent = this@MainActivity.accent
+                contentDescription = "איור מיכל דלק עם אחוז מילוי"
+            }
+            addView(fuelTankView)
+            fuelDashText = tv("—", 15f, textMain).apply {
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1.2f)
+                    .apply { marginStart = dp(10) }
+            }
+            addView(fuelDashText)
+        })
+
+        val battery = dashCard(root, "מצבר")
+        battery.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) }
+            batteryView = BatteryView(this@MainActivity).apply {
+                layoutParams = LinearLayout.LayoutParams(0, dp(120), 1f)
+                textMain = this@MainActivity.textMain
+                contentDescription = "איור מצבר עם מתח ומצב טעינה"
+            }
+            addView(batteryView)
+            batteryDashText = tv("—", 15f, textMain).apply {
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1.2f)
+                    .apply { marginStart = dp(10) }
+            }
+            addView(batteryDashText)
+        })
+    }
+
+    /** Saved dashboard values "k=v;..." -> map (last-known). */
+    private fun savedDashboard(): Map<String, Double> =
+        profile.lastDashboard.split(";").mapNotNull {
+            val kv = it.split("=")
+            if (kv.size == 2) kv[0] to (kv[1].toDoubleOrNull() ?: return@mapNotNull null)
+            else null
+        }.toMap()
+
+    /**
+     * Everything visible on the status tab as Hebrew summary + JSON
+     * (v1.10.1). Live values win; persisted last-known fills the
+     * rest, so sharing before a scan is never empty. Candidates not
+     * yet scanned are marked pending, not blank.
+     */
+    private fun buildStatusSnapshotText(): String {
+        val version = packageManager.getPackageInfo(packageName, 0)
+            .versionName ?: "?"
+        val at = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss",
+            java.util.Locale.US).format(java.util.Date())
+        val s = LiveState
+        val values = StatusPids.mergeValues(s.statusValues,
+            StatusPids.parsePersisted(profile.lastExperimental))
+        fun temp(liveV: Double?, saved: Double): Double? =
+            liveV ?: saved.takeIf { it.isFinite() }
+        val oil = temp(s.oilTempC, profile.lastOilTempC)
+        val inside = temp(s.insideTempC, profile.lastInsideTempC)
+        val outside = temp(s.outsideTempC, profile.lastOutsideTempC)
+        val wheels = s.tpmsWheels ?: Tpms.decodeSaved(profile.lastTpms)
+        val known = UiLogic.lastKnown(s.fuelLiters, s.odometerKm,
+            s.lastUpdateMs, profile.lastFuelLiters,
+            profile.lastOdometerKm, profile.lastKnownAtMs,
+            s.connected || s.demo, profile.tankLiters,
+            profile.sensorFullLiters)
+        val l100 = RefuelLogic.fullToFullConsumption(store.refuels(50))
+        val rangeKm = if (l100 != null && known.liters != null)
+            known.liters / l100 * 100 else null
+        fun f(v: Double?, d: Int) = v?.let {
+            "%.${d}f".format(java.util.Locale.US, it) }
+        val verified = mapOf<String, String?>(
+            "oil_temp_c" to f(oil, 0),
+            "inside_temp_c" to f(inside, 1),
+            "outside_temp_c" to f(outside, 1),
+            "tpms_psi_fl_fr_rr_rl" to wheels?.joinToString("/") {
+                "%.1f".format(java.util.Locale.US, it.psi) },
+            "tpms_temp_c_fl_fr_rr_rl" to wheels?.joinToString("/") {
+                it.tempC.toString() },
+            "fuel_liters" to f(known.liters, 1),
+            "fuel_pct" to f(known.pct, 0),
+            "fuel_sensor_liters" to f(known.sensorLiters, 1),
+            "odometer_km" to f(known.odometerKm, 0),
+            "range_km" to f(rangeKm, 0),
+            "voltage_v" to f(s.voltage, 1),
+            "coolant_c" to f(s.coolantC, 0),
+            "speed_kmh" to f(s.speedKmh, 0),
+            "rpm" to f(s.rpm, 0),
+            "intake_c" to f(s.intakeC, 0),
+            "throttle_pct" to f(s.throttlePct, 0),
+            "map_kpa" to f(s.mapKpa, 0),
+            "baro_kpa" to f(s.baroKpa, 0),
+            "boost_kpa" to f(DashboardLogic.boostKpa(s.mapKpa, s.baroKpa), 0),
+            "ambient_c" to f(s.ambientC, 0),
+            "engine_load_pct" to f(s.engineLoadPct, 0),
+            "fuel_rate_lh" to f(s.fuelRateLh, 1),
+            "missing_to_full_l" to f(known.missingLiters, 1),
+            "consumption_l100" to f(l100, 1)
+        )
+        val lines = mutableListOf<String>()
+        wheels?.let { w ->
+            val names = listOf("קדמי שמאל", "קדמי ימין",
+                "אחורי ימין", "אחורי שמאל")
+            w.forEachIndexed { i, wh -> lines +=
+                "גלגל ${names.getOrElse(i) { "$i" }}: " +
+                "%.0f PSI · %.2f bar · %d°C".format(
+                    java.util.Locale.US, wh.psi, wh.psi * 0.0689476,
+                    wh.tempC) }
+        }
+        oil?.let { lines += "שמן מנוע: ${f(it, 0)}°C" }
+        inside?.let { lines += "טמפ׳ פנים: ${f(it, 1)}°C" }
+        outside?.let { lines += "טמפ׳ חוץ: ${f(it, 1)}°C" }
+        known.liters?.let { lines += "דלק: ${f(it, 1)} ל׳" +
+            (known.pct?.let { p -> " · ${f(p, 0)}%" } ?: "") +
+            (known.sensorLiters?.let { sl ->
+                " · חיישן ${f(sl, 1)} ל׳" } ?: "") }
+        known.odometerKm?.let { lines += "קילומטראז׳: ${f(it, 0)} ק״מ" }
+        rangeKm?.let { lines += "טווח משוער: כ־${f(it, 0)} ק״מ" }
+        s.voltage?.let { lines += "מתח: ${f(it, 1)}V" }
+        s.coolantC?.let { lines += "נוזל קירור: ${f(it, 0)}°C" }
+        val tpmsRaw = s.tpmsRawHex.ifEmpty { profile.lastTpmsRaw }
+        return StatusPids.snapshotText(version, at,
+            s.connected && !s.demo, s.demo, values, tpmsRaw,
+            verified, lines,
+            rawLog = RawObdLog.text(System.currentTimeMillis()))
+    }
+
+    private fun shareStatusSnapshot() {
+        try {
+            val text = buildStatusSnapshotText()
+            // FileProvider exposes cache/shared/ only (file_paths.xml);
+            // writing to cacheDir root failed with "find configured
+            // root" in 1.9.1.
+            val dir = java.io.File(cacheDir, "shared").apply { mkdirs() }
+            val f = java.io.File(dir, "obd-status-snapshot.txt")
+            f.writeText(text)
+            val uri = FileProvider.getUriForFile(this,
+                "$packageName.fileprovider", f)
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, "תמונת מצב OBD")
+                putExtra(Intent.EXTRA_TEXT, text)
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                clipData = android.content.ClipData.newUri(
+                    contentResolver, "snapshot", uri)
+            }
+            startActivity(Intent.createChooser(intent, "שתף תמונת מצב"))
+        } catch (e: Exception) {
+            Toast.makeText(this, "שיתוף נכשל: ${e.message}",
+                Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun copyStatusSnapshot() {
+        try {
+            val cm = getSystemService(
+                android.content.ClipboardManager::class.java)
+            cm.setPrimaryClip(android.content.ClipData.newPlainText(
+                "תמונת מצב OBD", buildStatusSnapshotText()))
+            Toast.makeText(this, "תמונת המצב הועתקה",
+                Toast.LENGTH_SHORT).show()
+        } catch (e: Exception) {
+            Toast.makeText(this, "העתקה נכשלה: ${e.message}",
+                Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun refreshStatus() {
+        if (!::carStatusView.isInitialized) return
+        val s = LiveState
+        val now = System.currentTimeMillis()
+        val known = UiLogic.lastKnown(s.fuelLiters, s.odometerKm, s.lastUpdateMs,
+            profile.lastFuelLiters, profile.lastOdometerKm,
+            profile.lastKnownAtMs, s.connected || s.demo, profile.tankLiters,
+            profile.sensorFullLiters)
+        val live = s.connected && !s.demo
+        // Verified temps: live wins, else persisted last-known.
+        fun lastKnownTemp(liveV: Double?, saved: Double): Double? =
+            liveV ?: saved.takeIf { it.isFinite() }
+        val oil = lastKnownTemp(s.oilTempC, profile.lastOilTempC)
+        val inside = lastKnownTemp(s.insideTempC, profile.lastInsideTempC)
+        val outside = lastKnownTemp(s.outsideTempC, profile.lastOutsideTempC)
+        val l100 = RefuelLogic.fullToFullConsumption(store.refuels(50))
+        val rangeKm = if (l100 != null && known.liters != null)
+            known.liters / l100 * 100 else null
+        carStatusView.apply {
+            wheels = s.tpmsWheels ?: Tpms.decodeSaved(profile.lastTpms)
+            fuelText = when {
+                known.pct != null && known.missingLiters != null &&
+                    known.missingLiters < 0.5 ->
+                    "מלא · ${nu(known.liters, 1, "ל׳")}" +
+                        (known.sensorLiters?.let { " · חיישן ${nu(it, 1, "ל׳")}" } ?: "")
+                known.pct != null ->
+                    "${nu(known.liters, 1, "ל׳")} · ${UiLogic.numUnit(fmt(known.pct, 0, "%"))}"
+                else -> "—"
+            }
+            odometerText = known.odometerKm?.let {
+                UiLogic.numUnit("%,.0f ק״מ".format(java.util.Locale.US, it))
+            } ?: "—"
+            rangeText = rangeKm?.let { "כ־${nu(it, 0, "ק״מ")}" }
+            oilText = oil?.let { UiLogic.numUnit("${fmt(it, 0)}°C") } ?: "—"
+            insideText = inside?.let { UiLogic.numUnit("${fmt(it, 1)}°C") } ?: "—"
+            outsideText = outside?.let { UiLogic.numUnit("${fmt(it, 1)}°C") } ?: "—"
+            stale = !live
+            highlight = buildMap {
+                fun hl(key: String, value: String) {
+                    changeTracker.observe("car:$key", value, now)
+                        ?.let { put(key, highlightPalette[it]) }
+                }
+                hl("oil", oilText); hl("inside", insideText)
+                hl("outside", outsideText); hl("fuel", fuelText)
+                wheels?.forEachIndexed { i, w ->
+                    hl("wheel$i", "%.0f/%.2f/%d".format(
+                        java.util.Locale.US, w.psi, w.bar, w.tempC)) }
+            }
+            invalidate()
+        }
+        refreshDashboard(known, oil, live, now)
+        val statusAt = maxOf(s.tpmsAtMs, s.statusVerifiedAtMs,
+            profile.lastStatusAtMs, profile.lastTpmsAtMs)
+        statusStateView.text = when {
+            s.demo -> "הדגמה — מוצג ערך אחרון ידוע מהרכב"
+            live && s.tpmsState == "sleeping" ->
+                "מחובר · חיישני הגלגלים ישנים, סע כמה מאות מטרים"
+            live && s.tpmsState == "no_response" ->
+                "מחובר · אין תשובה ממודול הגלגלים כרגע"
+            live -> "מחובר לרכב · " +
+                if (statusAt > 0) UiLogic.updatedText(statusAt, now) else "ממתין לקריאה…"
+            statusAt > 0 || known.atMs > 0 ->
+                "לא מחובר · מצב אחרון · עודכן " +
+                    java.text.SimpleDateFormat("HH:mm", java.util.Locale("he"))
+                        .format(java.util.Date(maxOf(statusAt, known.atMs)))
+            else -> "לא מחובר לרכב. התחל מעקב בלשונית רכב."
+        }
+        tpmsRawView.text = s.tpmsRawHex.ifEmpty { "—" }
+        if (::statusCandView.isInitialized &&
+            experimentalBox.visibility == View.VISIBLE) {
+            val expValues = currentExpValues()
+            statusCandView.text = if (expValues.isEmpty())
+                "לא מחובר לרכב ואין ערכים שמורים."
+            else experimentalSpans(expValues)
+            prevExpValues = expValues
+        }
+    }
+
+    /**
+     * Dashboard refresh (v1.11.0): live values win, persisted
+     * last-known fills the rest dimmed. A value that changed is
+     * colored, rotating palette, so movement is obvious.
+     */
+    private fun refreshDashboard(known: UiLogic.Known, oil: Double?,
+                                 live: Boolean, now: Long) {
+        if (!::fuelTankView.isInitialized) return
+        val s = LiveState
+        val saved = savedDashboard()
+        fun v(liveV: Double?, key: String): Double? =
+            liveV ?: saved[key]
+        val voltage = v(s.voltage, "voltage")
+        val coolant = v(s.coolantC, "coolant")
+        val intake = v(s.intakeC, "intake")
+        val throttle = v(s.throttlePct, "throttle")
+        val map = v(s.mapKpa, "map")
+        val baro = v(s.baroKpa, "baro")
+        val ambient = v(s.ambientC, "ambient")
+        val load = v(s.engineLoadPct, "load")
+        val boost = DashboardLogic.boostKpa(map, baro)
+        fun tile(key: String, text: String) {
+            val view = dashTiles[key] ?: return
+            view.text = text
+            val slot = changeTracker.observe("dash:$key", text, now)
+            view.setTextColor(slot?.let { highlightPalette[it] } ?: textMain)
+            view.alpha = if (live) 1f else 0.65f
+        }
+        tile("rpm", if (live) nu(s.rpm, 0, "") else "—")
+        tile("speed", if (live) nu(s.speedKmh, 0, "קמ״ש") else "—")
+        tile("coolant", coolant?.let { UiLogic.numUnit("${fmt(it, 0)}°C") } ?: "—")
+        tile("oil", oil?.let { UiLogic.numUnit("${fmt(it, 0)}°C") } ?: "—")
+        tile("intake", intake?.let { UiLogic.numUnit("${fmt(it, 0)}°C") } ?: "—")
+        tile("ambient", ambient?.let { UiLogic.numUnit("${fmt(it, 0)}°C") } ?: "—")
+        tile("throttle", throttle?.let { UiLogic.numUnit("${fmt(it, 0)}%") } ?: "—")
+        tile("load", load?.let { UiLogic.numUnit("${fmt(it, 0)}%") } ?: "—")
+        tile("boost", boost?.let { UiLogic.numUnit("${fmt(it, 0)} kPa") } ?: "—")
+        tile("map", map?.let { UiLogic.numUnit("${fmt(it, 0)} kPa") } ?: "—")
+        tile("baro", baro?.let { UiLogic.numUnit("${fmt(it, 0)} kPa") } ?: "—")
+        tile("fuelRate", if (live) nu(s.fuelRateLh, 1, "ל׳/שעה") else "—")
+
+        // Fuel card: tank illustration + liters/%/missing/range/trip.
+        val refs = store.refuels(50)
+        val l100 = RefuelLogic.fullToFullConsumption(refs)
+        val rangeKm = DashboardLogic.rangeKm(known.liters, l100)
+        val tripKm = DashboardLogic.kmSinceRefuel(
+            known.odometerKm, refs.firstOrNull()?.odometerKm)
+        fuelTankView.pct = known.pct
+        fuelTankView.stale = !live
+        fuelTankView.invalidate()
+        val fuelLines = mutableListOf<String>()
+        known.liters?.let { fuelLines += "במיכל: ${nu(it, 1, "ל׳")}" +
+            (known.pct?.let { p -> " · ${UiLogic.numUnit(fmt(p, 0, "%"))}" } ?: "") }
+        known.sensorLiters?.let {
+            fuelLines += "חיישן: ${nu(it, 1, "ל׳")}" }
+        known.missingLiters?.let {
+            fuelLines += if (it < 0.5) "מלא" else "חסר למלא: ${nu(it, 1, "ל׳")}" }
+        fuelLines += if (rangeKm != null)
+            "נשאר לנסוע: כ־${nu(rangeKm, 0, "ק״מ")}"
+        else "נשאר לנסוע: אין נתון צריכה עדיין"
+        l100?.let { fuelLines += "צריכה: ${nu(it, 1, "ל׳/100ק״מ")}" }
+        tripKm?.let { fuelLines += "מאז תדלוק: ${nu(it, 0, "ק״מ")}" }
+        known.odometerKm?.let {
+            fuelLines += "קילומטראז׳: " +
+                UiLogic.numUnit("%,.0f ק״מ".format(java.util.Locale.US, it)) }
+        fuelDashText.text = fuelLines.joinToString("\n")
+        fuelDashText.alpha = if (live) 1f else 0.65f
+
+        // Battery card: illustration + voltage/charging inference.
+        val batt = DashboardLogic.batteryState(voltage, if (live) s.rpm else null)
+        batteryView.voltage = voltage
+        batteryView.charging = batt == DashboardLogic.Battery.CHARGING
+        batteryView.stale = !live
+        batteryView.invalidate()
+        val battLines = mutableListOf<String>()
+        voltage?.let { battLines += "מתח: ${nu(it, 1, "V")}" }
+        battLines += DashboardLogic.batteryLabel(batt) +
+            if (batt != DashboardLogic.Battery.UNKNOWN) " (הסקה מהמתח)" else ""
+        if (!live && profile.lastDashboardAtMs > 0) battLines +=
+            "מצב אחרון · עודכן " + java.text.SimpleDateFormat(
+                "HH:mm", java.util.Locale("he"))
+                .format(java.util.Date(profile.lastDashboardAtMs))
+        batteryDashText.text = battLines.joinToString("\n")
+        batteryDashText.alpha = if (live) 1f else 0.65f
+    }
+
+    /**
+     * Experimental list with changed bytes highlighted (v1.11.0):
+     * when a candidate's raw payload changes, the moved bytes get
+     * a background color, rotating each change, until the next one.
+     */
+    private fun experimentalSpans(values: Map<String, String>): CharSequence {
+        val sb = android.text.SpannableStringBuilder()
+        for ((g, cs) in StatusPids.experimental.groupBy { it.group }) {
+            sb.append("— $g —\n")
+            for (c in cs) {
+                val v = values[c.label]
+                val prev = prevExpValues[c.label]
+                if (v != null && prev != null && v != prev &&
+                    !v.startsWith("אין תשובה") && !prev.startsWith("אין תשובה")) {
+                    val idx = StatusPids.changedByteIndices(
+                        StatusPids.rawBytesOf(prev), StatusPids.rawBytesOf(v))
+                    if (idx.isNotEmpty()) {
+                        expDiff[c.label] = idx to (expNextSlot++ % highlightPalette.size)
+                    }
+                }
+                val mark = when {
+                    v == null -> "…"
+                    v.startsWith("אין תשובה") -> "✗"
+                    else -> "✓"
+                }
+                val lineStart = sb.length
+                sb.append("$mark ${c.label} (${c.header} ${c.command}) " +
+                    "[${c.history}]: ${v ?: "ממתין…"}\n")
+                val diff = expDiff[c.label]
+                val hex = StatusPids.rawHexOf(v)
+                if (diff != null && hex != null && v != null) {
+                    val hexStart = lineStart +
+                        sb.substring(lineStart).indexOf(hex)
+                    if (hexStart >= lineStart) {
+                        for (i in diff.first) {
+                            val bStart = hexStart + i * 3
+                            if (bStart + 2 <= hexStart + hex.length) {
+                                sb.setSpan(
+                                    android.text.style.BackgroundColorSpan(
+                                        highlightPalette[diff.second]),
+                                    bStart, bStart + 2,
+                                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                                sb.setSpan(
+                                    android.text.style.ForegroundColorSpan(
+                                        Color.WHITE),
+                                    bStart, bStart + 2,
+                                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return sb
+    }
+
     private fun fmt(v: Double?, digits: Int = 0, suffix: String = ""): String =
         if (v == null) "—" else "%.${digits}f%s".format(v, suffix)
 
@@ -428,6 +1059,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun refresh() {
         if (!::statusView.isInitialized) return
+        refreshStatus()
         val s = LiveState
         val now = System.currentTimeMillis()
         val known = UiLogic.lastKnown(s.fuelLiters, s.odometerKm, s.lastUpdateMs,
@@ -447,9 +1079,12 @@ class MainActivity : AppCompatActivity() {
             s.connected -> listOf(
                 profile.vehicleName,
                 s.adapterLabel.takeIf { it.isNotEmpty() }?.let { "מתאם $it" },
-                if (agoSec >= 0) "עודכן לפני $agoSec שנ׳" else null
+                when { agoSec < 0 -> null; agoSec < 5 -> "עודכן עכשיו"
+                    else -> "עודכן לפני $agoSec שנ׳" }
             ).filterNotNull().joinToString(" · ")
-            else -> profile.vehicleName + " · המעקב יתחיל לבד בכניסה לרכב"
+            else -> profile.vehicleName + if (profile.autoStartOnBt &&
+                !LiveState.userStoppedTracking) " · המעקב יתחיל לבד בכניסה לרכב"
+                else " · המעקב כבוי — לחץ התחל מעקב"
         }
         // Auto-start line only on failure, in human words.
         val autoFailed = profile.diagLastResult in listOf("fgs_blocked", "no_adapter") &&
@@ -460,14 +1095,16 @@ class MainActivity : AppCompatActivity() {
         // Single priority banner.
         val activeParking = ParkingStore(this).active()
         val totalCodes = s.storedDtcs.size + s.pendingDtcs.size + s.permanentDtcs.size
-        val banner = UiLogic.banner(totalCodes, s.milOn == true, known.pct,
+        // Codes from a previous session/demo must not banner as current.
+        val banner = UiLogic.banner(if (s.connected || s.demo) totalCodes else 0,
+            (s.connected || s.demo) && s.milOn == true, known.pct,
             activeParking?.paid == PaidState.PAID, autoFailed)
         bannerView.visibility = if (banner == UiLogic.Banner.NONE) View.GONE else View.VISIBLE
         bannerView.text = when (banner) {
-            UiLogic.Banner.CODES -> "יש $totalCodes קודי שגיאה — לחץ לפירוט"
+            UiLogic.Banner.CODES -> "יש $totalCodes קודי שגיאה — לחץ לפירוט ›"
             UiLogic.Banner.LOW_FUEL -> "דלק נמוך: ${nu(known.liters, 1, "ל׳")}"
             UiLogic.Banner.PAID_PARKING -> "חניה בתשלום רצה · " +
-                ParkingLogic.formatElapsed(activeParking!!.elapsedMs(now))
+                ParkingLogic.formatElapsed(activeParking!!.elapsedMs(now)) + " ›"
             UiLogic.Banner.AUTOSTART_FAIL -> "המעקב לא התחיל לבד — בדוק סוויץ׳ ומתאם"
             UiLogic.Banner.NONE -> ""
         }
@@ -484,8 +1121,10 @@ class MainActivity : AppCompatActivity() {
         mainBox.visibility = if (noAdapter) View.GONE else View.VISIBLE
         connectBtn.text = if (s.serviceRunning && !s.demo) "עצור מעקב" else "התחל מעקב"
         connectBtn.contentDescription = connectBtn.text
-        adapterBtn.isEnabled = !s.serviceRunning
-        adapterBtn.alpha = if (s.serviceRunning) 0.45f else 1f
+        // Stop is secondary while running: status+fuel are the glance
+        // targets, and a full-teal stop invites an accidental tap.
+        connectBtn.background = rounded(if (s.serviceRunning) cardBg else teal, 14)
+        connectBtn.setTextColor(if (s.serviceRunning) accent else Color.WHITE)
         demoBtn.text = if (s.demo && s.serviceRunning) "עצור הדגמה" else "מצב הדגמה (בלי רכב)"
         // Speed/engine are noise when disconnected: hide those cards.
         val live = s.connected || s.demo
@@ -523,7 +1162,9 @@ class MainActivity : AppCompatActivity() {
             c.sub.text = listOfNotNull(
                 if (known.stale && known.atMs > 0) UiLogic.updatedText(known.atMs, now) else null,
                 known.missingLiters?.let {
-                    if (it < 0.5) "מלא" else "חסר למלא: כ־${nu(it, 0, "ל׳")}" },
+                    if (it < 0.5) "מלא" + (known.sensorLiters?.let { sl ->
+                        " · חיישן ${nu(sl, 1, "ל׳")}" } ?: "")
+                    else "חסר למלא: כ־${nu(it, 0, "ל׳")}" },
                 rangeKm?.let { "טווח כ־${nu(it, 0, "ק״מ")}" },
                 if (known.pct == null) "ממתין לקריאת דלק מהרכב" else null
             ).joinToString(" · ")
@@ -542,9 +1183,9 @@ class MainActivity : AppCompatActivity() {
             c.value.text = if (l100 != null) nu(l100, 1, "ל׳/100ק״מ") else "—"
             c.sub.text = when {
                 l100 != null -> "${nu(100 / l100, 1, "ק״מ לליטר")} · ממלא למלא"
-                refs.none { it.full } -> "תופיע אחרי שני תדלוקים מלאים"
+                refs.none { it.full } -> "תופיע אחרי שני מלאים"
                 refs.count { it.full } < 2 ->
-                    "תופיע אחרי התדלוק המלא הבא (${nu(km, 0, "ק״מ")} מאז תדלוק)"
+                    "תופיע אחרי התדלוק המלא הבא"
                 else -> "תקן ליטרים מהמשאבה כדי לחשב צריכה אמיתית"
             }
         }
@@ -616,12 +1257,6 @@ class MainActivity : AppCompatActivity() {
         else -> "עדיין לא היה ניסיון"
     }
 
-    /** Short one-liner for the main screen; full detail in diagnostics. */
-    private fun autoStartShortText(): String {
-        val state = if (profile.autoStartOnBt) "מופעלת" else "כבויה"
-        val mark = if (profile.diagLastResult == "started") " ✓" else ""
-        return "הפעלה אוטומטית $state · ניסיון אחרון ${fmtTime(profile.diagLastAttemptAtMs)}$mark"
-    }
 
     /** Full auto-start + stop/crash diagnostics for profile/diagnostics. */
     private fun autoStartDiagText(): String {
@@ -687,6 +1322,10 @@ class MainActivity : AppCompatActivity() {
     // ---------- adapter picker ----------
     @SuppressLint("MissingPermission")
     private fun adapterPicker() {
+        if (LiveState.serviceRunning) {
+            Toast.makeText(this, "עצור מעקב כדי להחליף מתאם", Toast.LENGTH_LONG).show()
+            return
+        }
         requestPermissionsIfNeeded()
         val items = mutableListOf<String>()
         val actions = mutableListOf<() -> Unit>()
@@ -1178,10 +1817,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun haSettings() {
         val ha = HaStore(this)
-        val haEnabled = check("שלח את כמות הדלק ל־Home Assistant (webhook)", ha.enabled) {
+        lateinit var haEnabled: CheckBox
+        haEnabled = check("שלח את כמות הדלק ל־Home Assistant (webhook)", ha.enabled) {
             if (it && !ha.hasUrl) {
                 Toast.makeText(this, "הדבק קודם כתובת webhook", Toast.LENGTH_LONG).show()
-                ha.enabled = false
+                ha.enabled = false; haEnabled.isChecked = false
             } else ha.enabled = it
         }
         val haUrl = input(

@@ -33,12 +33,6 @@ class UiLogicTest {
         assertNull(none.liters); assertNull(none.pct); assertFalse(none.stale)
     }
 
-    @Test fun fuelPctDerivedAndClamped() {
-        assertEquals(100.0, UiLogic.fuelPct(47.2, 47.0)!!, 0.001)
-        assertEquals(0.0, UiLogic.fuelPct(0.0, 50.0)!!, 0.001)
-        assertNull(UiLogic.fuelPct(null, 50.0))
-        assertNull(UiLogic.fuelPct(10.0, 0.0))
-    }
 
     @Test fun displayFuelSenderFullCalibration() {
         // Roman 2026-12-25: sender reads 47.2 on a truly full 50 L
@@ -60,6 +54,11 @@ class UiLogicTest {
         assertEquals(50.0, k.liters!!, 0.001)
         assertEquals(100.0, k.pct!!, 0.001)
         assertEquals(0.0, k.missingLiters!!, 0.001)
+        // Sensor reading rides along for "מלא · חיישן 47.0 ל׳" (2026-12-27).
+        assertEquals(47.0, k.sensorLiters!!, 0.001)
+        val liveFull = UiLogic.lastKnown(47.2, 41348.0, 2000, -1.0, -1.0, 0,
+            true, 50.0, 47.2)
+        assertEquals(47.2, liveFull.sensorLiters!!, 0.001)
     }
 
     @Test fun updatedTextRelative() {
