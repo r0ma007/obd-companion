@@ -8,7 +8,7 @@
 ומתקנים כל תיאור עיצוב/פונקציונליות שהשתנה. לא משחררים גרסה עם מפרט מיושן.
 
 - חבילה: `com.roman.obdcompanion`
-- גרסה נוכחית: **1.11.1** (`versionCode 28`), נמסרה 2026-12-28
+- גרסה נוכחית: **1.11.2** (`versionCode 29`), נמסרה 2026-12-28
 - פלטפורמה: Android, `minSdk 26`, `targetSdk 36`, Kotlin + Views/AppCompat
 - שפה וכיוון: עברית, RTL
 - סטטוס בדיקה: הבנייה והחתימה אומתו (אותה חתימה כמו 1.6.5, מתקינה
@@ -482,6 +482,20 @@ FileProvider חושף רק תיקיית לוג חיפוש ו־cache שיתוף.
 ---
 
 ## 6. היסטוריית גרסאות
+
+### 1.11.2 — 2026-12-28 (`versionCode 29`)
+תיקון התקנה: ה־APK הידני של 1.11.1 נכשל בהתקנה בטלפון
+(״App not installed״, צילום 20:03). הופסקה הרכבה ידנית של APK.
+1.11.2 נבנתה ב־Gradle `assembleDebug` מלא, באותו קוד דשבורד
+ובאותו מפתח חתימה. מתכון הזיכרון שעבד בסביבה: Gradle מקומי
+מ־tools (לא wrapper שמוריד), `--offline --no-daemon
+--no-parallel --max-workers=1`, Kotlin in-process, ו־GRADLE_OPTS
+אחד ללקוח ולבנייה (`-Xmx512m -XX:MaxMetaspaceSize=256m
+-XX:+UseSerialGC`) בלי `org.gradle.jvmargs` נפרד — כך אין fork
+של single-use daemon שנהרג מלחץ זיכרון. אומת: BUILD SUCCESSFUL,
+badging 1.11.2/29, minSdk 26/targetSdk 36, חתימת v2 זהה
+ל־1.10.1, zipalign תקין, 5,077 מחלקות ו־0 חסרות מול 1.10.1.
+לא נבדקה עדיין התקנה/פתיחה על הטלפון.
 
 ### 1.11.1 — 2026-12-28 (`versionCode 28`)
 תיקון קריסה בפתיחה של 1.11.0 (רומן דיווח 20:00, קורסת מיד
