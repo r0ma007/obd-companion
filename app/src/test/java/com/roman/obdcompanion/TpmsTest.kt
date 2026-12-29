@@ -48,6 +48,25 @@ class TpmsTest {
     @Test fun sleepingZeros() {
         val w = Tpms.decode(List(18) { 0 })!!
         assertTrue(Tpms.allSleeping(w))
-        assertEquals(-50, w[0].tempC)
+        assertTrue(w.all { it.sleeping && !it.hasValue })
+    }
+
+    @Test fun partialSleepingKeepsLastKnown() {
+        // 2026-12-29 raw: three wheels zero, only RR live 31 PSI.
+        val raw = listOf(0xFF,0xFF,0,0, 0,0, 0,2, 0,0, 0,2,
+            0x9C,0x3D,1,0, 0,0,0,2)
+        val w = Tpms.decode(raw)!!
+        assertFalse(Tpms.allSleeping(w)); assertTrue(Tpms.anySleeping(w))
+        assertEquals(31.2, w[2].psi, 0.001); assertFalse(w[2].sleeping)
+        val last = Tpms.decode(payload)!!
+        val merged = Tpms.mergeSleeping(w, last)
+        assertEquals(32.0, merged[0].psi, 0.001)
+        assertTrue(merged[0].sleeping); assertTrue(merged[0].hasValue)
+        assertEquals(31.2, merged[2].psi, 0.001)
+        // No last-known: stays no-value, encode/decode round-trips.
+        val bare = Tpms.mergeSleeping(w, null)
+        assertFalse(bare[0].hasValue)
+        val back = Tpms.decodeSaved(Tpms.encode(bare))!!
+        assertFalse(back[0].hasValue); assertEquals(31.2, back[2].psi, 0.001)
     }
 }

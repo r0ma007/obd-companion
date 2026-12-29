@@ -106,13 +106,22 @@ class CarStatusView(ctx: Context) : View(ctx) {
             val align = if (isLeft) Paint.Align.RIGHT else Paint.Align.LEFT
             text.textAlign = align; text.textSize = dp(21f)
             text.color = highlight["wheel$idx"] ?: textMain; text.alpha = alpha
-            val psi = wheel?.let { "%.0f".format(it.psi) } ?: "—"
+            val psi = when {
+                wheel == null -> "—"
+                !wheel.hasValue -> "ישן"
+                else -> "%.0f".format(wheel.psi)
+            }
             canvas.drawText(psi, anchorX, rect.centerY() + dp(2f), text)
             textPlain.textAlign = align; textPlain.textSize = dp(12f)
             textPlain.color = textSub; textPlain.alpha = alpha
-            val sub = wheel?.let { "%.2f bar · %d°".format(it.bar, it.tempC) } ?: "PSI"
+            val sub = when {
+                wheel == null -> "PSI"
+                !wheel.hasValue -> "אין נתון"
+                wheel.sleeping -> "%.2f bar · %d° · ישן".format(wheel.bar, wheel.tempC)
+                else -> "%.2f bar · %d°".format(wheel.bar, wheel.tempC)
+            }
             canvas.drawText(sub, anchorX, rect.centerY() + dp(19f), textPlain)
-            if (wheel != null) {
+            if (wheel != null && wheel.hasValue) {
                 textPlain.textSize = dp(11f)
                 canvas.drawText("PSI", anchorX, rect.centerY() - dp(16f), textPlain)
             }

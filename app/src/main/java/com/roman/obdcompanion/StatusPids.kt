@@ -46,12 +46,12 @@ object StatusPids {
         // Boost raw bits: not verified enough to decode/show as data.
         StatusCandidate("מנוע", "גדישה גולמית", "7E0", "22E003", "עונה גולמי, לא מפוענח") { p -> bits(p) },
         // Gear/DCT/steering gave no response on Roman's car.
-        StatusCandidate("גיר", "גיר: טמפ׳ והילוך (אין תשובה ברכב)", "7E1", "2201A0", "אין תשובה ברכב (28.12)") { p ->
+        StatusCandidate("גיר", "גיר: טמפ׳ והילוך (NRC 31)", "7E1", "2201A0", "NRC 7F2231 requestOutOfRange (29.12), בלי סשן UDS") { p ->
             if (p.size > 21) "${p[13] - 40}°C · הילוך ${p[21]}" else null
         },
-        StatusCandidate("גיר", "מצמד DCT 101 (אין תשובה ברכב)", "7E1", "220101", "אין תשובה ברכב (28.12)") { p -> bits(p) },
-        StatusCandidate("גיר", "מצמד DCT 102 (אין תשובה ברכב)", "7E1", "220102", "אין תשובה ברכב (28.12)") { p -> bits(p) },
-        StatusCandidate("הגה", "הגה 7D1 (אין תשובה ברכב)", "7D1", "220104", "אין תשובה ברכב (28.12)") { p -> bits(p) },
+        StatusCandidate("גיר", "מצמד DCT 101 (NRC 31)", "7E1", "220101", "NRC 7F2231 requestOutOfRange (29.12), בלי סשן UDS") { p -> bits(p) },
+        StatusCandidate("גיר", "מצמד DCT 102 (NRC 31)", "7E1", "220102", "NRC 7F2231 requestOutOfRange (29.12), בלי סשן UDS") { p -> bits(p) },
+        StatusCandidate("הגה", "הגה 7D1 (NRC 31)", "7D1", "220104", "NRC 7F2231 requestOutOfRange (29.12)") { p -> bits(p) },
         // Disproven 2026-12-28: byte-identical in locked /
         // driver-open / driver-unlocked states. Raw only, never
         // presented as door/lock/handbrake state.
@@ -71,35 +71,35 @@ object StatusPids {
         StatusCandidate("לוח", "לוח B002 גולמי (לא עוקב הילוך P/D — נפסל במבחן)", "7C6", "22B002", "נפסל כהילוך P/D 28.12") { p -> bits(p) },
         // Steering assist is 7D4 in opendbc Hyundai/Kia topology
         // (7D1 is brake control); same DID guess, raw.
-        StatusCandidate("הגה", "הגה 7D4 (מודול חלופי)", "7D4", "220104", "אין תשובה ברכב (28.12)") { p -> bits(p) },
-        StatusCandidate("בלמים", "בלמים 7D1 גולמי (מתג בלם?)", "7D1", "220101", "אין תשובה ברכב (28.12)") { p -> bits(p) },
+        StatusCandidate("הגה", "הגה 7D4 (מודול חלופי, NRC 31)", "7D4", "220104", "NRC 7F2231 requestOutOfRange (29.12)") { p -> bits(p) },
+        StatusCandidate("בלמים", "בלמים 7D1 גולמי (מתג בלם?, NRC 31)", "7D1", "220101", "NRC 7F2231 requestOutOfRange (29.12)") { p -> bits(p) },
         // Climate raw: AC compressor / blower bits hunt (same DID as
         // verified temps, first bytes raw).
-        StatusCandidate("אקלים", "אקלים גולמי (מדחס מזגן?)", "7B3", "220100", "עונה גולמי, מדחס לא אומת") { p -> bits(p) },
+        StatusCandidate("אקלים", "אקלים גולמי (מאייד בייט7?)", "7B3", "220100", "בייט7=0x56→3°C מועמד מאייד (29.12), מדחס לא אומת") { p -> bits(p) },
         // Legacy Hyundai engine block 21 01 (OBDb Venue): MAP at
         // bits128-143 low-byte-first, /256 kPa. Guess on Kona.
-        StatusCandidate("מנוע", "בלוק מנוע 2101 (MAP?)", "7E0", "2101", "אין תשובה ברכב (28.12)") { p ->
+        StatusCandidate("מנוע", "בלוק מנוע 2101 (MAP?, NRC 11)", "7E0", "2101", "NRC 7F2111 serviceNotSupported (29.12)") { p ->
             if (p.size > 17) "MAP? %.0f kPa".format((p[17] * 256 + p[16]) / 256.0)
             else bits(p)
         },
         // Standard PIDs not shown elsewhere: support unknown on
         // this car (05/2F/A6/10 absent), answering itself is data.
-        StatusCandidate("מנוע", "טמפ׳ יניקה תקני 010F", "7DF", "010F", "לא נבדק באמת — באג סריקה תוקן ב־1.10.1") { p ->
+        StatusCandidate("מנוע", "טמפ׳ יניקה תקני 010F", "7DF", "010F", "אומת עונה 29.12") { p ->
             if (p.isNotEmpty()) "${p[0] - 40}°C" else null
         },
-        StatusCandidate("מנוע", "מצערת תקני 0111", "7DF", "0111", "לא נבדק באמת — באג סריקה תוקן ב־1.10.1") { p ->
+        StatusCandidate("מנוע", "מצערת תקני 0111", "7DF", "0111", "אומת עונה 29.12") { p ->
             if (p.isNotEmpty()) "%.0f%%".format(p[0] * 100.0 / 255) else null
         },
-        StatusCandidate("מנוע", "MAP תקני 010B", "7DF", "010B", "לא נבדק באמת — באג סריקה תוקן ב־1.10.1") { p ->
+        StatusCandidate("מנוע", "MAP תקני 010B", "7DF", "010B", "אומת עונה 29.12") { p ->
             if (p.isNotEmpty()) "${p[0]} kPa" else null
         },
-        StatusCandidate("מנוע", "ברומטרי תקני 0133", "7DF", "0133", "לא נבדק באמת — באג סריקה תוקן ב־1.10.1") { p ->
+        StatusCandidate("מנוע", "ברומטרי תקני 0133", "7DF", "0133", "אומת עונה 29.12") { p ->
             if (p.isNotEmpty()) "${p[0]} kPa" else null
         },
-        StatusCandidate("אקלים", "טמפ׳ סביבה תקני 0146", "7DF", "0146", "לא נבדק באמת — באג סריקה תוקן ב־1.10.1") { p ->
+        StatusCandidate("אקלים", "טמפ׳ סביבה תקני 0146", "7DF", "0146", "אומת עונה 29.12") { p ->
             if (p.isNotEmpty()) "${p[0] - 40}°C" else null
         },
-        StatusCandidate("מנוע", "חום שמן תקני 015C", "7DF", "015C", "לא נבדק באמת — באג סריקה תוקן ב־1.10.1") { p ->
+        StatusCandidate("מנוע", "חום שמן תקני 015C", "7DF", "015C", "NO DATA אומת 29.12 — לא נתמך") { p ->
             if (p.isNotEmpty()) "${p[0] - 40}°C" else null
         },
         // --- recheck round v1.11.0 (Roman: check ALL candidates,
@@ -125,35 +125,35 @@ object StatusPids {
         // Standard PIDs the car itself lists as supported
         // (IDEAS-OBD-CODES.md) but the app never used.
         StatusCandidate("מנוע", "עומס מנוע תקני 0104", "7DF", "0104",
-            "נתמך לפי רשימת הרכב, לא נוצל") { p ->
+            "אומת עונה 29.12") { p ->
             if (p.isNotEmpty()) "%.0f%%".format(p[0] * 100.0 / 255) else null
         },
         StatusCandidate("מנוע", "קידום הצתה תקני 010E", "7DF", "010E",
-            "נתמך לפי רשימת הרכב, לא נוצל") { p ->
+            "אומת עונה 29.12") { p ->
             if (p.isNotEmpty()) "%.1f°".format(p[0] / 2.0 - 64) else null
         },
         StatusCandidate("מנוע", "תיקון דלק קצר 0106", "7DF", "0106",
-            "נתמך לפי רשימת הרכב, לא נוצל") { p ->
+            "אומת עונה 29.12") { p ->
             if (p.isNotEmpty()) "%.1f%%".format((p[0] - 128) * 100.0 / 128) else null
         },
         StatusCandidate("מנוע", "תיקון דלק ארוך 0107", "7DF", "0107",
-            "נתמך לפי רשימת הרכב, לא נוצל") { p ->
+            "אומת עונה 29.12") { p ->
             if (p.isNotEmpty()) "%.1f%%".format((p[0] - 128) * 100.0 / 128) else null
         },
         StatusCandidate("מנוע", "זמן מנוע תקני 011F", "7DF", "011F",
-            "נתמך לפי רשימת הרכב, לא נוצל") { p ->
+            "אומת עונה 29.12") { p ->
             if (p.size >= 2) "${p[0] * 256 + p[1]} שנ׳" else null
         },
         StatusCandidate("מנוע", "טמפ׳ קטליזטור 013C", "7DF", "013C",
-            "נתמך לפי רשימת הרכב, לא נוצל") { p ->
+            "אומת עונה 29.12") { p ->
             if (p.size >= 2) "%.0f°C".format((p[0] * 256 + p[1]) / 10.0 - 40) else null
         },
         StatusCandidate("מנוע", "עומס מוחלט 0143", "7DF", "0143",
-            "נתמך לפי רשימת הרכב, לא נוצל") { p ->
+            "אומת עונה 29.12") { p ->
             if (p.size >= 2) "%.0f%%".format((p[0] * 256 + p[1]) * 100.0 / 255) else null
         },
         StatusCandidate("מנוע", "מצב דוושה 0149", "7DF", "0149",
-            "נתמך לפי רשימת הרכב, לא נוצל") { p ->
+            "אומת עונה 29.12") { p ->
             if (p.isNotEmpty()) "%.0f%%".format(p[0] * 100.0 / 255) else null
         }
     )

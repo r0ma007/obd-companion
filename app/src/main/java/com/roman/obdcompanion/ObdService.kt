@@ -868,14 +868,14 @@ class ObdService : Service() {
         }
         LiveState.tpmsRawHex = PidUtil.hex(payload)
         profile.lastTpmsRaw = LiveState.tpmsRawHex
-        if (Tpms.allSleeping(wheels)) {
-            LiveState.tpmsState = "sleeping"
-            return
-        }
-        LiveState.tpmsWheels = wheels
+        // Per-wheel sleeping (2026-12-29: 3 zero, RR live): keep
+        // last-known for sleeping wheels, never show 0 PSI / -50 C.
+        val merged = Tpms.mergeSleeping(wheels,
+            LiveState.tpmsWheels ?: Tpms.decodeSaved(profile.lastTpms))
+        LiveState.tpmsWheels = merged
         LiveState.tpmsAtMs = System.currentTimeMillis()
-        LiveState.tpmsState = ""
-        profile.lastTpms = Tpms.encode(wheels)
+        LiveState.tpmsState = if (Tpms.anySleeping(merged)) "sleeping" else ""
+        profile.lastTpms = Tpms.encode(merged)
         profile.lastTpmsAtMs = LiveState.tpmsAtMs
         markGood()
     }

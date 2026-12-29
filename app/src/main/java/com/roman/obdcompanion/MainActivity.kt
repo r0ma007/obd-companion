@@ -738,9 +738,12 @@ class MainActivity : AppCompatActivity() {
             "inside_temp_c" to f(inside, 1),
             "outside_temp_c" to f(outside, 1),
             "tpms_psi_fl_fr_rr_rl" to wheels?.joinToString("/") {
-                "%.1f".format(java.util.Locale.US, it.psi) },
+                if (it.hasValue) "%.1f".format(java.util.Locale.US, it.psi)
+                else "null" },
             "tpms_temp_c_fl_fr_rr_rl" to wheels?.joinToString("/") {
-                it.tempC.toString() },
+                if (it.hasValue) it.tempC.toString() else "null" },
+            "tpms_sleeping_fl_fr_rr_rl" to wheels?.joinToString("/") {
+                it.sleeping.toString() },
             "fuel_liters" to f(known.liters, 1),
             "fuel_pct" to f(known.pct, 0),
             "fuel_sensor_liters" to f(known.sensorLiters, 1),
@@ -766,10 +769,13 @@ class MainActivity : AppCompatActivity() {
             val names = listOf("קדמי שמאל", "קדמי ימין",
                 "אחורי ימין", "אחורי שמאל")
             w.forEachIndexed { i, wh -> lines +=
-                "גלגל ${names.getOrElse(i) { "$i" }}: " +
-                "%.0f PSI · %.2f bar · %d°C".format(
-                    java.util.Locale.US, wh.psi, wh.psi * 0.0689476,
-                    wh.tempC) }
+                "גלגל ${names.getOrElse(i) { "$i" }}: " + when {
+                    !wh.hasValue -> "חיישן ישן/אין נתון"
+                    wh.sleeping -> "%.0f PSI · %.2f bar · %d°C (חיישן ישן, ערך אחרון)"
+                        .format(java.util.Locale.US, wh.psi, wh.bar, wh.tempC)
+                    else -> "%.0f PSI · %.2f bar · %d°C"
+                        .format(java.util.Locale.US, wh.psi, wh.bar, wh.tempC)
+                } }
         }
         oil?.let { lines += "שמן מנוע: ${f(it, 0)}°C" }
         inside?.let { lines += "טמפ׳ פנים: ${f(it, 1)}°C" }
@@ -886,7 +892,7 @@ class MainActivity : AppCompatActivity() {
         statusStateView.text = when {
             s.demo -> "הדגמה — מוצג ערך אחרון ידוע מהרכב"
             live && s.tpmsState == "sleeping" ->
-                "מחובר · חיישני הגלגלים ישנים, סע כמה מאות מטרים"
+                "מחובר · חלק מחיישני הגלגלים ישנים, מוצג ערך אחרון"
             live && s.tpmsState == "no_response" ->
                 "מחובר · אין תשובה ממודול הגלגלים כרגע"
             live -> "מחובר לרכב · " +
