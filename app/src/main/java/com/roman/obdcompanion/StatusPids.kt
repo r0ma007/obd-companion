@@ -75,7 +75,7 @@ object StatusPids {
         StatusCandidate("בלמים", "בלמים 7D1 גולמי (מתג בלם?, NRC 31)", "7D1", "220101", "NRC 7F2231 requestOutOfRange (29.12)") { p -> bits(p) },
         // Climate raw: AC compressor / blower bits hunt (same DID as
         // verified temps, first bytes raw).
-        StatusCandidate("אקלים", "אקלים גולמי (מאייד בייט7?)", "7B3", "220100", "בייט7=0x56→3°C מועמד מאייד (29.12), מדחס לא אומת") { p ->
+        StatusCandidate("אקלים", "אקלים גולמי (מאייד בייט7?)", "7B3", "220100", "בייט7 יציב 3.0-3.5°C כל הנסיעה 29.12 — מאייד חזק, לכבות מזגן לאימות") { p ->
             if (p.size > 7) "מאייד? %.1f°C".format(p[7] / 2.0 - 40) else bits(p) },
         // Legacy Hyundai engine block 21 01 (OBDb Venue): MAP at
         // bits128-143 low-byte-first, /256 kPa. Guess on Kona.
@@ -120,11 +120,11 @@ object StatusPids {
         StatusCandidate("גוף", "BC02 גולמי (משפחת BCM)", "770", "22BC02",
             "חדש — שכן של BC03/04 שנפסלו") { p -> bits(p) },
         StatusCandidate("גוף", "BC05 איתותים? (עונה, פענוח לבדיקה)", "770", "22BC05",
-            "עונה 29.12; canair/OBDb: בייט0 אורות איתות, לבדוק A/B") { p ->
+            "עונה קבוע 7F1320 ב־29.12, לא זז בנסיעה; איתות רק ב־A/B") { p ->
             if (p.isNotEmpty()) "איתות? %02X".format(p[0]) else bits(p) },
         StatusCandidate("גוף", "BC06 בלם? (עונה, פענוח לבדיקה)", "770", "22BC06",
-            "עונה 29.12; בייט4=2D בלוג, מועמד דוושת בלם לבדוק A/B") { p ->
-            if (p.size > 4) "בלם? בייט4=%02X".format(p[4]) else bits(p) },
+            "עונה 29.12; בייט4=2D בעמידה/בלם, 00 בנסיעה — מועמד מתג בלם חזק") { p ->
+            if (p.size > 4) "בלם? ${if (p[4]==0x2D) "לחוץ" else if (p[4]==0) "משוחרר" else "%02X".format(p[4])}" else bits(p) },
         // Standard PIDs the car itself lists as supported
         // (IDEAS-OBD-CODES.md) but the app never used.
         StatusCandidate("מנוע", "עומס מנוע תקני 0104", "7DF", "0104",
@@ -164,71 +164,72 @@ object StatusPids {
         // session, no UDS 10 03. Key idea: legacy KWP 21xx mirrors
         // rejected 22 01xx blocks (21A0 TCM, 2101 ESC/MDPS).
         StatusCandidate("בלמים", "ESC 2101 גלגלים/הגה/בלם?", "7D1", "2101",
-            "חדש 29.12 OBDb/4PDA: גלגלים בייט11-14, הגה 25-26") { p ->
+            "NRC 7F2111 serviceNotSupported ב־29.12 — 21xx סגור") { p ->
             if (p.size > 26) "גלגלים ${p[11]}/${p[12]}/${p[13]}/${p[14]} קמ\"ש · הגה %.1f°".format(
                 ((p[25] shl 8) or p[26]).toShort() / 10.0) else bits(p) },
         StatusCandidate("הגה", "MDPS 2101 זווית הגה?", "7D4", "2101",
-            "חדש 29.12 OBDb i30: בייט3-4 חתום/10") { p ->
+            "NRC 7F2121 busyRepeatRequest ב־29.12 — 21xx סגור") { p ->
             if (p.size > 4) "הגה %.1f°".format(
                 ((p[3] shl 8) or p[4]).toShort() / 10.0) else bits(p) },
-        StatusCandidate("הגה", "MDPS זרם מנוע הגה?", "7D4", "220101",
-            "חדש 29.12 OBDb Kona ענה: בייט11 חתום A") { p ->
-            if (p.size > 11) "זרם ${p[11].toByte()} A" else bits(p) },
+        StatusCandidate("הגה", "MDPS 220101 זווית הגה?", "7D4", "220101",
+            "עונה 29.12; בייט11 לא זרם (קפץ ל־102/‎-64A), בייט2-3 חתום/10 מועמד זווית") { p ->
+            if (p.size > 3) "זווית? %.1f°".format(
+                ((p[2] shl 8) or p[3]).toShort() / 10.0) else bits(p) },
         StatusCandidate("גיר", "TCM 21A0 הילוך/טמפ׳ גיר?", "7E1", "21A0",
-            "חדש 29.12 OBDb/4PDA: בורר20 הילוך21 טמפ13") { p ->
+            "NRC 7F2111 serviceNotSupported ב־29.12 — 21xx סגור") { p ->
             if (p.size > 21) "בורר ${p[20]} · הילוך ${p[21]} · גיר ${p[13]-40}°C" else bits(p) },
         StatusCandidate("גיר", "TCM 21A4 DCT גולמי", "7E1", "21A4",
-            "חדש 29.12 OBDb: בלוק DCT, אולי מצמדים") { p -> bits(p) },
+            "NRC 7F2111 serviceNotSupported ב־29.12 — 21xx סגור") { p -> bits(p) },
         StatusCandidate("גיר", "TCM 01A4 מצמדים/הילוך?", "7E1", "2201A4",
-            "חדש 29.12 OBDb Tucson/Elantra: מצמד בייט29-32") { p ->
+            "עונה 29.12; הילוך בייט23/24 עוקב מהירות (1 עמידה,2 ב־10,3 ב־27), מצמד 92-104°C") { p ->
             if (p.size > 32) "הילוך ${p[23] and 15}→${p[24] and 15} · מצמד %.0f/%.0f°C".format(
                 (((p[29] shl 8) or p[30]) * 2 - 40).toDouble(),
                 (((p[31] shl 8) or p[32]) * 2 - 40).toDouble()) else bits(p) },
-        StatusCandidate("גיר", "TCM 01A5 הילוך אי־זוגי/זוגי?", "7E1", "2201A5",
-            "חדש 29.12 OBDb Elantra DCT preselection") { p ->
-            if (p.size > 5) "אי־זוגי ${p[4]} · זוגי ${p[5]}" else bits(p) },
+        StatusCandidate("גיר", "TCM 01A5 גולמי (לא הילוך)", "7E1", "2201A5",
+            "עונה 29.12; בייט4/5 לא הילוך (18/63 בעמידה), כנראה מהירויות/מומנט") { p -> bits(p) },
         StatusCandidate("גוף", "BC07 תא מטען/מפשיר?", "770", "22BC07",
-            "חדש 29.12 canair/OBDb, לבדוק A/B") { p -> bits(p) },
+            "עונה קבוע ב־29.12 בנסיעה, לבדוק A/B") { p -> bits(p) },
         StatusCandidate("גוף", "BC08 איתותים?", "770", "22BC08",
-            "חדש 29.12 OBDb Kona/i30, אולי NRC31") { p -> bits(p) },
+            "עונה קבוע 0010 ב־29.12, לא איתות בנסיעה רגילה; A/B") { p -> bits(p) },
         StatusCandidate("גוף", "BC10 קוד אורות חוץ?", "770", "22BC10",
-            "חדש 29.12 OBDb Ceed ענה") { p ->
+            "NRC 7F2231 ב־29.12 — לא קיים בקונה") { p ->
             if (p.isNotEmpty()) "אורות קוד ${p[0] shr 4}" else bits(p) },
         StatusCandidate("גוף", "B00D ידית אורות?", "7A0", "22B00D",
-            "חדש 29.12 canair BCM: 0כבוי 1AUTO 2חניה 3דלוק") { p ->
-            if (p.isNotEmpty()) "ידית ${p[0]}" else bits(p) },
+            "עונה קבוע FCFEFC00 01100200 ב־29.12; בייט4=01 מועמד AUTO, בייט0 לא ידית") { p ->
+            if (p.size > 4) "ידית? בייט4=${p[4]}" else bits(p) },
         StatusCandidate("גוף", "B003 אור סביבה/מתח BCM?", "7A0", "22B003",
-            "חדש 29.12 canair: בייט2 אור, בייט0 מתח") { p ->
-            if (p.size > 2) "אור ${p[2]} · מתח %.1fV".format(p[0] * 0.08) else bits(p) },
+            "עונה 29.12; בייט4×0.08=14.2V תואם מתח, בייט0 קבוע לא מתח") { p ->
+            if (p.size > 4) "מתח BCM? %.1fV".format(p[4] * 0.08) else bits(p) },
         StatusCandidate("גוף", "B005 שלט/ידית אורות?", "7A0", "22B005",
-            "חדש 29.12 canair BCM, אירועי שלט רגעיים") { p -> bits(p) },
+            "עונה קבוע 30 ב־29.12, אירועי שלט רק ב־A/B") { p -> bits(p) },
         StatusCandidate("גוף", "B006 דלת פתוחה בחניה?", "7A0", "22B006",
-            "חדש 29.12 canair: 04=דלת פתוחה כבוי") { p -> bits(p) },
+            "NRC 7F2231 ב־29.12 — לא קיים בקונה") { p -> bits(p) },
         StatusCandidate("בלמים", "EPB בלם יד חשמלי גולמי", "7D5", "22C101",
-            "חדש 29.12 canair EPB, אולי שקט בבנזין") { p -> bits(p) },
+            "NO DATA ב־29.12 — אין EPB נגיש/מודול שקט") { p -> bits(p) },
         StatusCandidate("גוף", "מפתח חכם מצב נעילה?", "7A5", "22B007",
-            "חדש 29.12 canair SKM, נרדם מהר") { p -> bits(p) },
+            "עונה קבוע 29.12, לעיתים 7F2278 pending לפני תשובה; נעילה ב־A/B") { p -> bits(p) },
         StatusCandidate("מנוע", "לחץ מסילת דלק GDI 0123", "7DF", "0123",
-            "חדש 29.12 SAE, תמיכה לבדוק") { p ->
+            "אומת 29.12: 79bar סרק, עד 160bar בעומס") { p ->
             if (p.size >= 2) "%.0f bar".format((p[0]*256+p[1]) * 10.0 / 100) else null },
         StatusCandidate("מנוע", "למבדה בפועל 0134", "7DF", "0134",
-            "חדש 29.12 SAE wideband B1S1") { p ->
+            "אומת 29.12: λ~0.97-1.00") { p ->
             if (p.size >= 2) "λ %.3f".format((p[0]*256+p[1]) * 2.0 / 65536) else null },
         StatusCandidate("מנוע", "למבדה מבוקש 0144", "7DF", "0144",
-            "חדש 29.12 SAE commanded λ") { p ->
+            "אומת 29.12: λ מבוקש 1.000") { p ->
             if (p.size >= 2) "λ %.3f".format((p[0]*256+p[1]) * 2.0 / 65536) else null },
         StatusCandidate("מנוע", "קצב דלק גרם/שנ׳ 019D", "7DF", "019D",
-            "חדש 29.12 SAE, סקיילינג לאמת מול 015E") { p -> bits(p) },
+            "אומת 29.12; גולמי≈10×ליטר/שעה של 015E, לכן ÷50≈גרם/שנ׳") { p ->
+            if (p.size >= 2) "%.2f גרם/שנ׳?".format((p[0]*256+p[1]) / 50.0) else null },
         StatusCandidate("אקלים", "לחץ מזגן/מאוורר E014?", "7E0", "22E014",
-            "חדש 29.12 OBDb Kona: בייט14 לחץ, 11-12 מאוורר") { p ->
+            "NRC 7F2222 conditionsNotCorrect ב־29.12") { p ->
             if (p.size > 14) "מזגן %.0f kPa".format(p[14] * 13.79) else bits(p) },
         StatusCandidate("מנוע", "מונה החטאות E01D?", "7E0", "22E01D",
-            "חדש 29.12 OBDb Kona ענה: צילינדרים בייט4-11") { p -> bits(p) },
-        StatusCandidate("מנוע", "נקישות E004?", "7E0", "22E004",
-            "חדש 29.12 OBDb Kona: בייט21") { p ->
-            if (p.size > 21) "נקישות ${p[21]}" else bits(p) },
+            "NRC 7F2222 conditionsNotCorrect ב־29.12") { p -> bits(p) },
+        StatusCandidate("מנוע", "E004 גולמי (לא נקישות)", "7E0", "22E004",
+            "עונה 29.12; בייט21 קופץ 0-255, לא מונה נקישות") { p ->
+            bits(p) },
         StatusCandidate("מנוע", "טורבו/וייסטגייט E021?", "7E0", "22E021",
-            "חדש 29.12 OBDb Kona: גדישה+דויטי וייסטגייט") { p -> bits(p) },
+            "NRC 7F2222 conditionsNotCorrect ב־29.12") { p -> bits(p) },
         StatusCandidate("מנוע", "מרחק עם MIL דלוק 0121", "7DF", "0121",
             "חדש 29.12 SAE, משלים 0131") { p ->
             if (p.size >= 2) "${p[0]*256+p[1]} ק״מ" else null },
@@ -236,13 +237,13 @@ object StatusPids {
             "חדש 29.12 SAE, משלים 0131") { p ->
             if (p.isNotEmpty()) "${p[0]}" else null },
         StatusCandidate("מנוע", "מפת תמיכה 0120", "7DF", "0120",
-            "חדש 29.12: bitmap תקני, מי עונה") { p -> bits(p) },
+            "29.12: מנוע A005B011 + גיר 00018001 (שני ECU)") { p -> bitmapList(0x20, p) },
         StatusCandidate("מנוע", "מפת תמיכה 0140", "7DF", "0140",
-            "חדש 29.12: bitmap תקני") { p -> bits(p) },
+            "29.12: מנוע FED08C05 + גיר 80000000") { p -> bitmapList(0x40, p) },
         StatusCandidate("מנוע", "מפת תמיכה 0160", "7DF", "0160",
-            "חדש 29.12: bitmap תקני") { p -> bits(p) },
+            "29.12: רק 67 ו־80") { p -> bitmapList(0x60, p) },
         StatusCandidate("מנוע", "מפת תמיכה 0180", "7DF", "0180",
-            "חדש 29.12: bitmap תקני") { p -> bits(p) }
+            "29.12: רק 9D") { p -> bitmapList(0x80, p) }
     )
 
     /** Live values win over persisted last-known (v1.10.1 share
@@ -410,6 +411,15 @@ object StatusPids {
         }
         return sb.toString()
     }
+
+    /** Supported PID list from a 4-byte bitmap payload. Note the
+     *  functional request is answered by engine AND TCM with
+     *  different bitmaps; PidUtil truncates to the first reply, so
+     *  this may show either ECU — union is in Elm.discoverPids. */
+    fun bitmapList(base: Int, p: List<Int>): String? =
+        if (p.size < 4) null else (0 until 32)
+            .filter { p[it / 8] and (0x80 shr (it % 8)) != 0 }
+            .joinToString(" ") { "%02X".format(base + it + 1) }
 
     /** Payload bit N, MSB-first from bit 0 (OBDb convention). */
     fun bit(p: List<Int>, n: Int): Int =

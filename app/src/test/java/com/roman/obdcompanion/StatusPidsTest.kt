@@ -95,6 +95,36 @@ class StatusPidsTest {
         assertTrue(text.contains("\"raw_hex\": \"F3 FF E8\""))
     }
 
+    @Test fun snapshot1114Decodes() {
+        fun cand(cmd: String) = StatusPids.experimental.first { it.command == cmd }
+        // TCM 01A4 real payload 2026-12-29 stopped: gear 1, clutch 102/98.
+        val tcm = listOf(0xFF,0xFF,0xFF,0xC0,0x0B,0x14,0x00,0x2D,0,0,0,0x06,
+            0x92,0x43,0x7C,0x0B,0x14,0x08,0x74,0xB8,0x11,0x08,0x07,0x01,0x01,
+            0xF0,0xFD,0xC0,0xFF,0x00,0x47,0x00,0x45)
+        assertEquals("הילוך 1→1 · מצמד 102/98°C", cand("2201A4").decode(tcm))
+        // Bitmap lists, engine 0120 / 0160 / 0180 real values.
+        assertEquals("21 23 2E 30 31 33 34 3C 40",
+            cand("0120").decode(listOf(0xA0,0x05,0xB0,0x11)))
+        assertEquals("67 80", cand("0160").decode(listOf(0x02,0,0,0x01)))
+        assertEquals("9D", cand("0180").decode(listOf(0,0,0,0x08)))
+        // BC06 brake byte, B003 voltage byte4, 019D scaling.
+        assertTrue(cand("22BC06").decode(listOf(0xB4,0x80,0,0,0x2D))!!.contains("לחוץ"))
+        assertTrue(cand("22BC06").decode(listOf(0xB4,0x80,0,0,0))!!.contains("משוחרר"))
+        assertTrue(StatusPids.experimental.first { it.header=="7A0" && it.command=="22B003" }.decode(listOf(0x8F,0xC0,0,0,0xB2))!!.contains("14.2V"))
+        assertEquals("0.14 גרם/שנ׳?", cand("019D").decode(listOf(0,7)))
+    }
+
+    @Test fun pendingAndDualEcuParsing() {
+        // Smart-key 7F2278 responsePending before ISO-TP reply must
+        // not shift the payload (real log 2026-12-29).
+        val resp = "7F2278 011 0:62B0071E3FB8 1:0000E400007FFF 2:00000000AAAAAA  >"
+        assertEquals(listOf(0x1E,0x3F,0xB8,0,0,0xE4),
+            PidUtil.payload("22B007", resp)!!.take(6))
+        // Dual-ECU bitmap: payload stops at second ECU echo.
+        assertEquals(listOf(0xA0,0x05,0xB0,0x11),
+            PidUtil.payload("0120", "4120A005B011 412000018001  >"))
+    }
+
     @Test fun mergeLiveOverPersistedAndAliases() {
         val persisted = StatusPids.parsePersisted(
             "אורות BC09 (ביט55 גבוה/63 נמוך?)\u0001גבוה 0 · 00 30\n" +

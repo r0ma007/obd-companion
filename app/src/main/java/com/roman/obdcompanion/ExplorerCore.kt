@@ -81,8 +81,16 @@ object PidUtil {
                 val pid = cmd.substring(2, 4).toIntOrNull(16) ?: return null
                 val expect = 0x40 + service
                 for (i in 0 until bytes.size - 1)
-                    if (bytes[i] == expect && bytes[i + 1] == pid)
-                        return bytes.subList(i + 2, bytes.size)
+                    if (bytes[i] == expect && bytes[i + 1] == pid) {
+                        // Functional requests are answered by engine
+                        // AND TCM (bitmaps 0120/0140, 2026-12-29);
+                        // stop at the second ECU's echo so its bytes
+                        // don't append to the first payload.
+                        var end = bytes.size
+                        for (j in i + 3 until bytes.size - 1)
+                            if (bytes[j] == expect && bytes[j + 1] == pid) { end = j; break }
+                        return bytes.subList(i + 2, end)
+                    }
                 null
             }
             0x22 -> {

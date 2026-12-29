@@ -165,7 +165,10 @@ class Elm(private val transport: Transport) : Transport.Listener {
          * Without this, frame-index bytes shift every payload offset.
          */
         fun hexBytes(resp: String): List<Int> {
-            val clean = resp.uppercase()
+            // UDS responsePending (7F <service> 78, seen on smart-key
+            // 7A5 22B007 2026-12-29) precedes the real ISO-TP reply;
+            // leaving it in shifts every payload byte by 3.
+            val clean = resp.uppercase().replace(Regex("7F[0-9A-F]{2}78"), " ")
                 .replace("SEARCHING...", " ").replace("NO DATA", " ")
                 .replace("CAN ERROR", " ").replace("UNABLE TO CONNECT", " ")
                 .replace("STOPPED", " ").replace("ERROR", " ").replace("?", " ")
