@@ -37,6 +37,50 @@ object StatusPids {
     fun climateC(p: List<Int>): Pair<Double, Double>? =
         if (p.size > 6) (p[5] / 2.0 - 40) to (p[6] / 2.0 - 40) else null
 
+    /** Evaporator (v1.11.6): same climate payload, byte7 /2-40.
+     *  Stable 3.0-3.5 C across two drives with AC on; AC-off
+     *  rise still to confirm, so UI labels it plainly. */
+    fun evaporatorC(p: List<Int>): Double? =
+        if (p.size > 7) p[7] / 2.0 - 40 else null
+
+    data class GearClutch(val current: Int, val target: Int,
+                          val clutch1C: Double, val clutch2C: Double)
+
+    /** TCM 7E1 2201A4 (verified 2026-12-29, two drives): gear
+     *  current/target bytes 23/24 low nibble (1 standstill, 2 at
+     *  ~10 km/h, 3 at ~27); clutch temps bytes 29-32 as two
+     *  u16 *2-40 C (92-104 C first drive, 128/114 C stop-and-go
+     *  later — modeled dry-clutch temps, rise is plausible). */
+    fun gearClutch(p: List<Int>): GearClutch? {
+        if (p.size <= 32) return null
+        val cur = p[23] and 15; val tgt = p[24] and 15
+        if (cur !in 0..8 || tgt !in 0..8) return null
+        fun temp(i: Int) = ((p[i] shl 8) or p[i + 1]) * 2.0 - 40
+        val c1 = temp(29); val c2 = temp(31)
+        if (c1 !in -40.0..320.0 || c2 !in -40.0..320.0) return null
+        return GearClutch(cur, tgt, c1, c2)
+    }
+
+    /** Brake switch 770 22BC06 byte4: 0x2D pressed (standstill,
+     *  every sample), 0x00 released (driving). Other = unknown. */
+    fun brakePressed(p: List<Int>): Boolean? = when {
+        p.size <= 4 -> null
+        p[4] == 0x2D -> true
+        p[4] == 0 -> false
+        else -> null
+    }
+
+    /** Clutch heat level for UI color (app guidance, not a
+     *  Hyundai threshold): 0 normal, 1 hot, 2 very hot. Dry DCT
+     *  modeled temps pass 140 C in creep; cluster overheat
+     *  warnings come far higher, so warn early but calmly. */
+    fun clutchHeat(c: Double?): Int = when {
+        c == null -> 0
+        c >= 180 -> 2
+        c >= 140 -> 1
+        else -> 0
+    }
+
     const val OIL_HEADER = "7E0"; const val OIL_COMMAND = "22E001"
     const val CLIMATE_HEADER = "7B3"; const val CLIMATE_COMMAND = "220100"
 
@@ -75,8 +119,8 @@ object StatusPids {
         StatusCandidate("בלמים", "בלמים 7D1 גולמי (מתג בלם?, NRC 31)", "7D1", "220101", "NRC 7F2231 requestOutOfRange (29.12)") { p -> bits(p) },
         // Climate raw: AC compressor / blower bits hunt (same DID as
         // verified temps, first bytes raw).
-        StatusCandidate("אקלים", "אקלים גולמי (מאייד בייט7?)", "7B3", "220100", "בייט7 יציב 3.0-3.5°C כל הנסיעה 29.12 — מאייד חזק, לכבות מזגן לאימות") { p ->
-            if (p.size > 7) "מאייד? %.1f°C".format(p[7] / 2.0 - 40) else bits(p) },
+        StatusCandidate("אקלים", "אקלים גולמי (מאייד בייט7)", "7B3", "220100", "בייט7 יציב 3.0-3.5°C בשתי נסיעות 29.12; מוצג בדשבורד, כיבוי מזגן לאימות סופי") { p ->
+            evaporatorC(p)?.let { "מאייד %.1f°C".format(it) } ?: bits(p) },
         // Legacy Hyundai engine block 21 01 (OBDb Venue): MAP at
         // bits128-143 low-byte-first, /256 kPa. Guess on Kona.
         StatusCandidate("מנוע", "בלוק מנוע 2101 (MAP?, NRC 11)", "7E0", "2101", "NRC 7F2111 serviceNotSupported (29.12)") { p ->
@@ -123,8 +167,8 @@ object StatusPids {
             "עונה קבוע 7F1320 ב־29.12, לא זז בנסיעה; איתות רק ב־A/B") { p ->
             if (p.isNotEmpty()) "איתות? %02X".format(p[0]) else bits(p) },
         StatusCandidate("גוף", "BC06 בלם? (עונה, פענוח לבדיקה)", "770", "22BC06",
-            "עונה 29.12; בייט4=2D בעמידה/בלם, 00 בנסיעה — מועמד מתג בלם חזק") { p ->
-            if (p.size > 4) "בלם? ${if (p[4]==0x2D) "לחוץ" else if (p[4]==0) "משוחרר" else "%02X".format(p[4])}" else bits(p) },
+            "מאומת 29.12; בייט4=2D לחוץ בעמידה, 00 משוחרר בנסיעה; מוצג גם בדשבורד") { p ->
+            brakePressed(p)?.let { "בלם ${if (it) "לחוץ" else "משוחרר"}" } ?: bits(p) },
         // Standard PIDs the car itself lists as supported
         // (IDEAS-OBD-CODES.md) but the app never used.
         StatusCandidate("מנוע", "עומס מנוע תקני 0104", "7DF", "0104",
@@ -181,10 +225,8 @@ object StatusPids {
         StatusCandidate("גיר", "TCM 21A4 DCT גולמי", "7E1", "21A4",
             "NRC 7F2111 serviceNotSupported ב־29.12 — 21xx סגור") { p -> bits(p) },
         StatusCandidate("גיר", "TCM 01A4 מצמדים/הילוך?", "7E1", "2201A4",
-            "עונה 29.12; הילוך בייט23/24 עוקב מהירות (1 עמידה,2 ב־10,3 ב־27), מצמד 92-104°C") { p ->
-            if (p.size > 32) "הילוך ${p[23] and 15}→${p[24] and 15} · מצמד %.0f/%.0f°C".format(
-                (((p[29] shl 8) or p[30]) * 2 - 40).toDouble(),
-                (((p[31] shl 8) or p[32]) * 2 - 40).toDouble()) else bits(p) },
+            "מאומת 29.12 בשתי נסיעות; הילוך בייט23/24, מצמד 92-128°C בעצור־סע; מוצג גם בדשבורד") { p ->
+            gearClutch(p)?.let { "הילוך ${it.current}→${it.target} · מצמד %.0f/%.0f°C".format(it.clutch1C, it.clutch2C) } ?: bits(p) },
         StatusCandidate("גיר", "TCM 01A5 גולמי (לא הילוך)", "7E1", "2201A5",
             "עונה 29.12; בייט4/5 לא הילוך (18/63 בעמידה), כנראה מהירויות/מומנט") { p -> bits(p) },
         StatusCandidate("גוף", "BC07 תא מטען/מפשיר?", "770", "22BC07",
@@ -236,6 +278,8 @@ object StatusPids {
         StatusCandidate("מנוע", "חימומים מאז איפוס 0130", "7DF", "0130",
             "חדש 29.12 SAE, משלים 0131") { p ->
             if (p.isNotEmpty()) "${p[0]}" else null },
+        StatusCandidate("מנוע", "מפת תמיכה 0100", "7DF", "0100",
+            "29.12: מנוע B63EA813 (01,03,04,06,07,0B,0C,0D,0E,0F,11,13,15,1C,1F,20) + גיר 80000001 (01,20); אין 05/10/2F/5C") { p -> bitmapList(0x00, p) },
         StatusCandidate("מנוע", "מפת תמיכה 0120", "7DF", "0120",
             "29.12: מנוע A005B011 + גיר 00018001 (שני ECU)") { p -> bitmapList(0x20, p) },
         StatusCandidate("מנוע", "מפת תמיכה 0140", "7DF", "0140",
@@ -412,14 +456,32 @@ object StatusPids {
         return sb.toString()
     }
 
-    /** Supported PID list from a 4-byte bitmap payload. Note the
-     *  functional request is answered by engine AND TCM with
-     *  different bitmaps; PidUtil truncates to the first reply, so
-     *  this may show either ECU — union is in Elm.discoverPids. */
+    /** Supported PID list from a 4-byte bitmap payload. */
     fun bitmapList(base: Int, p: List<Int>): String? =
         if (p.size < 4) null else (0 until 32)
             .filter { p[it / 8] and (0x80 shr (it % 8)) != 0 }
             .joinToString(" ") { "%02X".format(base + it + 1) }
+
+    /**
+     * Bitmap display for the dual-ECU functional reply (v1.11.6
+     * fix): engine and TCM both answer, order varies, and taking
+     * the first reply showed the TCM's short list (30 31 40) as
+     * if it were the engine's. Sort by popcount: the rich bitmap
+     * is the engine, the sparse one the TCM; label both.
+     * Returns display text to engine payload (for raw hex suffix).
+     */
+    fun bitmapDisplay(base: Int,
+                      payloads: List<List<Int>>): Pair<String, List<Int>>? {
+        val valid = payloads.filter { it.size >= 4 }.distinct()
+        if (valid.isEmpty()) return null
+        val sorted = valid.sortedByDescending { p ->
+            (0 until 32).count { p[it / 8] and (0x80 shr (it % 8)) != 0 } }
+        val engine = sorted.first()
+        val text = if (sorted.size == 1) bitmapList(base, engine) ?: return null
+            else "מנוע: ${bitmapList(base, engine)} · גיר: " +
+                sorted.drop(1).joinToString(" / ") { bitmapList(base, it) ?: "" }
+        return text to engine.take(4)
+    }
 
     /** Payload bit N, MSB-first from bit 0 (OBDb convention). */
     fun bit(p: List<Int>, n: Int): Int =

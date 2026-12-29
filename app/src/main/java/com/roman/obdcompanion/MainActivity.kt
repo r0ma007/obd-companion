@@ -659,6 +659,13 @@ class MainActivity : AppCompatActivity() {
         dashTileRow(engine, listOf(
             "map" to "MAP", "baro" to "ברומטרי", "fuelRate" to "קצב דלק"))
 
+        // Promoted verified (v1.11.6): gear/clutch/brake/evaporator.
+        val gear = dashCard(root, "גיר ומזגן")
+        dashTileRow(gear, listOf(
+            "gear" to "הילוך", "gearTarget" to "הילוך יעד", "brake" to "בלם"))
+        dashTileRow(gear, listOf(
+            "clutch1" to "מצמד 1", "clutch2" to "מצמד 2", "evaporator" to "מאייד"))
+
         val fuel = dashCard(root, "דלק")
         fuel.addView(LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -762,7 +769,13 @@ class MainActivity : AppCompatActivity() {
             "engine_load_pct" to f(s.engineLoadPct, 0),
             "fuel_rate_lh" to f(s.fuelRateLh, 1),
             "missing_to_full_l" to f(known.missingLiters, 1),
-            "consumption_l100" to f(l100, 1)
+            "consumption_l100" to f(l100, 1),
+            "gear_current" to s.gearCurrent?.toString(),
+            "gear_target" to s.gearTarget?.toString(),
+            "clutch1_c" to f(s.clutch1C, 0),
+            "clutch2_c" to f(s.clutch2C, 0),
+            "brake_pressed" to s.brakePressed?.toString(),
+            "evaporator_c" to f(s.evaporatorC, 1)
         )
         val lines = mutableListOf<String>()
         wheels?.let { w ->
@@ -788,6 +801,14 @@ class MainActivity : AppCompatActivity() {
         rangeKm?.let { lines += "טווח משוער: כ־${f(it, 0)} ק״מ" }
         s.voltage?.let { lines += "מתח: ${f(it, 1)}V" }
         s.coolantC?.let { lines += "נוזל קירור: ${f(it, 0)}°C" }
+        s.gearCurrent?.let { lines += "הילוך: $it" +
+            (s.gearTarget?.let { t -> " → $t" } ?: "") }
+        if (s.clutch1C != null && s.clutch2C != null) lines +=
+            "מצמדים: ${f(s.clutch1C, 0)}/${f(s.clutch2C, 0)}°C" +
+            if (StatusPids.clutchHeat(maxOf(s.clutch1C!!, s.clutch2C!!)) > 0)
+                " (חם)" else ""
+        s.brakePressed?.let { lines += "בלם: ${if (it) "לחוץ" else "משוחרר"}" }
+        s.evaporatorC?.let { lines += "מאייד מזגן: ${f(it, 1)}°C" }
         val tpmsRaw = s.tpmsRawHex.ifEmpty { profile.lastTpmsRaw }
         return StatusPids.snapshotText(version, at,
             s.connected && !s.demo, s.demo, values, tpmsRaw,
@@ -954,6 +975,26 @@ class MainActivity : AppCompatActivity() {
         tile("map", map?.let { UiLogic.numUnit("${fmt(it, 0)} kPa") } ?: "—")
         tile("baro", baro?.let { UiLogic.numUnit("${fmt(it, 0)} kPa") } ?: "—")
         tile("fuelRate", if (live) nu(s.fuelRateLh, 1, "ל׳/שעה") else "—")
+        val gear = s.gearCurrent ?: saved["gear"]?.toInt()
+        val gearTarget = s.gearTarget ?: saved["gearTarget"]?.toInt()
+        val clutch1 = v(s.clutch1C, "clutch1")
+        val clutch2 = v(s.clutch2C, "clutch2")
+        val brake = s.brakePressed ?: saved["brake"]?.let { it > 0.5 }
+        val evaporator = v(s.evaporatorC, "evaporator")
+        tile("gear", gear?.toString() ?: "—")
+        tile("gearTarget", gearTarget?.toString() ?: "—")
+        tile("brake", brake?.let { if (it) "לחוץ" else "משוחרר" } ?: "—")
+        tile("clutch1", clutch1?.let { UiLogic.numUnit("${fmt(it, 0)}°C") } ?: "—")
+        tile("clutch2", clutch2?.let { UiLogic.numUnit("${fmt(it, 0)}°C") } ?: "—")
+        tile("evaporator", evaporator?.let { UiLogic.numUnit("${fmt(it, 1)}°C") } ?: "—")
+        // Clutch heat color overrides change highlighting: orange
+        // from 140 C, red from 180 C (app guidance, dry DCT).
+        for ((key, c) in listOf("clutch1" to clutch1, "clutch2" to clutch2)) {
+            when (StatusPids.clutchHeat(c)) {
+                1 -> dashTiles[key]?.setTextColor(0xFFE65100.toInt())
+                2 -> dashTiles[key]?.setTextColor(0xFFC62828.toInt())
+            }
+        }
 
         // Fuel card: tank illustration + liters/%/missing/range/trip.
         val refs = store.refuels(50)

@@ -87,6 +87,7 @@ class ObdService : Service() {
         const val RECONNECT_RETRY_MS = 20_000L
         /** No ECU answer for this long while "connected" = stale link, reconnect. */
         const val STALE_RESPONSE_MS = 90_000L
+        val BITMAP_COMMANDS = setOf("0100", "0120", "0140", "0160", "0180")
         @Volatile var instance: ObdService? = null
         @Volatile var requestDtcRefresh = false
         /**
@@ -762,6 +763,12 @@ class ObdService : Service() {
                     LiveState.addLog("dashboard poll failed: ${e.javaClass.simpleName}")
                 }
             }
+            // Promoted gear/brake (v1.11.6): status tab only, every
+            // other cycle (~1.4 s) so gear changes are visible.
+            if (cycle % 2 == 0 && LiveState.statusTabVisible && !demoMode &&
+                !explorerHeld()) try { pollGearBrake(elm) } catch (e: Exception) {
+                LiveState.addLog("gear/brake poll failed: ${e.javaClass.simpleName}")
+            }
             // Experimental candidates only while their collapsed
             // section is expanded (v1.10.1): eight per poll cycle
             // (~0.7 s), so one full round of all candidates
@@ -907,6 +914,11 @@ class ObdService : Service() {
                 }
             }
         queryDid(elm, StatusPids.CLIMATE_HEADER, StatusPids.CLIMATE_COMMAND)
+            ?.also { payload ->
+                StatusPids.evaporatorC(payload)?.let { ev ->
+                    if (ev in -20.0..60.0) LiveState.evaporatorC = ev
+                }
+            }
             ?.let { StatusPids.climateC(it) }?.let { (inside, outside) ->
                 if (inside in -30.0..70.0 && outside in -40.0..60.0) {
                     LiveState.insideTempC = inside; LiveState.outsideTempC = outside
@@ -919,6 +931,22 @@ class ObdService : Service() {
             profile.lastStatusAtMs = LiveState.statusVerifiedAtMs
             markGood()
         }
+    }
+
+    /** Gear/clutch + brake switch (v1.11.6 promoted verified). */
+    private fun pollGearBrake(elm: Elm) {
+        queryDid(elm, "7E1", "2201A4", 1500)
+            ?.let { StatusPids.gearClutch(it) }?.let { g ->
+                LiveState.gearCurrent = g.current
+                LiveState.gearTarget = g.target
+                LiveState.clutch1C = g.clutch1C
+                LiveState.clutch2C = g.clutch2C
+                markGood()
+            }
+        queryDid(elm, "770", "22BC06", 1500)
+            ?.let { StatusPids.brakePressed(it) }?.let {
+                LiveState.brakePressed = it
+            }
     }
 
     /**
@@ -959,6 +987,12 @@ class ObdService : Service() {
         LiveState.ambientC?.let { saved["ambient"] = it }
         LiveState.oilStdC?.let { saved["oilStd"] = it }
         LiveState.engineLoadPct?.let { saved["load"] = it }
+        LiveState.gearCurrent?.let { saved["gear"] = it.toDouble() }
+        LiveState.gearTarget?.let { saved["gearTarget"] = it.toDouble() }
+        LiveState.clutch1C?.let { saved["clutch1"] = it }
+        LiveState.clutch2C?.let { saved["clutch2"] = it }
+        LiveState.brakePressed?.let { saved["brake"] = if (it) 1.0 else 0.0 }
+        LiveState.evaporatorC?.let { saved["evaporator"] = it }
         profile.lastDashboard = saved.entries.joinToString(";") {
             "${it.key}=${"%.2f".format(java.util.Locale.US, it.value)}" }
         profile.lastDashboardAtMs = LiveState.dashboardAtMs
@@ -966,6 +1000,7 @@ class ObdService : Service() {
     }
 
     private var statusCandidateIdx = 0
+
 
     /**
      * Experimental candidates, [count] per poll cycle (v1.10.1).
@@ -991,7 +1026,9 @@ class ObdService : Service() {
                             elm.cmd("ATAR"); elm.cmd("ATSH7DF")
                             currentHeader = null
                         }
-                        cand.command.removePrefix("01")
+                        // Bitmaps are queried raw below (both ECUs).
+                        if (cand.command in BITMAP_COMMANDS) null
+                        else cand.command.removePrefix("01")
                             .toIntOrNull(16)?.let { elm.pid(it, 1200) }
                     } else {
                         if (currentHeader != cand.header) {
@@ -1004,12 +1041,26 @@ class ObdService : Service() {
                             elm.cmd(cand.command, 1200))
                     }
                 } catch (_: Exception) { null }
-                values[cand.label] = if (payload == null) "אין תשובה"
-                else {
-                    val decoded = cand.decode(payload)
-                    val hex = PidUtil.hex(payload.take(24)) +
-                        if (payload.size > 24) " …" else ""
-                    if (decoded != null) "$decoded · $hex" else hex
+                // Bitmap candidates (v1.11.6): engine+TCM both
+                // answer; first-reply truncation showed whichever
+                // ECU answered first. Re-query raw and label both.
+                val bitmap = if (cand.header == "7DF" &&
+                    cand.command in BITMAP_COMMANDS) try {
+                    val base = cand.command.removePrefix("01")
+                        .toInt(16)
+                    StatusPids.bitmapDisplay(base, Elm.parsePidResponses(
+                        elm.cmd(cand.command, 1500), base))
+                } catch (_: Exception) { null } else null
+                values[cand.label] = when {
+                    bitmap != null ->
+                        "${bitmap.first} · ${PidUtil.hex(bitmap.second)}"
+                    payload == null -> "אין תשובה"
+                    else -> {
+                        val decoded = cand.decode(payload)
+                        val hex = PidUtil.hex(payload.take(24)) +
+                            if (payload.size > 24) " …" else ""
+                        if (decoded != null) "$decoded · $hex" else hex
+                    }
                 }
             }
         } finally {

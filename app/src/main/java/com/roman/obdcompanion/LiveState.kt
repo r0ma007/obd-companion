@@ -48,6 +48,14 @@ object LiveState {
     @Volatile var statusValues: Map<String, String> = emptyMap()
     /** Verified status values on the car illustration (v1.10.0). */
     @Volatile var oilTempC: Double? = null
+    /** Promoted verified (v1.11.6): gear/clutch 7E1 2201A4,
+     *  brake switch 770 22BC06 byte4, evaporator 7B3 byte7. */
+    @Volatile var gearCurrent: Int? = null
+    @Volatile var gearTarget: Int? = null
+    @Volatile var clutch1C: Double? = null
+    @Volatile var clutch2C: Double? = null
+    @Volatile var brakePressed: Boolean? = null
+    @Volatile var evaporatorC: Double? = null
     @Volatile var insideTempC: Double? = null
     @Volatile var outsideTempC: Double? = null
     @Volatile var statusVerifiedAtMs = 0L

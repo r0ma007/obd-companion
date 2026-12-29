@@ -138,4 +138,45 @@ class StatusPidsTest {
         assertEquals("F3 FF", StatusPids.rawHexOf("bits · F3 FF"))
         assertNull(StatusPids.rawHexOf("אין תשובה"))
     }
+
+    @Test fun promotedGearClutchBrakeEvaporator() {
+        // Real 01A4 payload from 2026-12-29 08:08 log (gear 1->1,
+        // clutch raw 0x54/0x4D -> 128/114 C).
+        val p = listOf(0xFF,0xFF,0xFF,0xC0,0x0E,0x74,0x01,0x33,
+            0x00,0x04,0xA6,0x0F,0x24,0x43,0x7C,0x0C,0x92,0x08,
+            0x62,0xB7,0x0F,0x08,0x07,0x01,0x01,0xF0,0xFD,0xC0,
+            0xFF,0x00,0x54,0x00,0x4D)
+        val g = StatusPids.gearClutch(p)!!
+        assertEquals(1, g.current); assertEquals(1, g.target)
+        assertEquals(128.0, g.clutch1C, 0.01)
+        assertEquals(114.0, g.clutch2C, 0.01)
+        assertEquals(null, StatusPids.gearClutch(p.take(20)))
+        assertEquals(true, StatusPids.brakePressed(
+            listOf(0xB4,0x80,0,0,0x2D,0,0,0)))
+        assertEquals(false, StatusPids.brakePressed(
+            listOf(0xB4,0x80,0,0,0,0,0,0)))
+        assertEquals(null, StatusPids.brakePressed(
+            listOf(0xB4,0x80,0,0,0x11,0,0,0)))
+        assertEquals(3.5, StatusPids.evaporatorC(
+            listOf(0x7E,0x10,0x06,0x68,0xFF,0x7D,0x6D,0x57))!!, 0.01)
+        assertEquals(0, StatusPids.clutchHeat(128.0))
+        assertEquals(1, StatusPids.clutchHeat(140.0))
+        assertEquals(2, StatusPids.clutchHeat(180.0))
+    }
+
+    @Test fun bitmapDisplayLabelsBothEcusAnyOrder() {
+        val engine = listOf(0xA0,0x05,0xB0,0x11)
+        val tcm = listOf(0x00,0x01,0x80,0x01)
+        for (order in listOf(listOf(engine, tcm), listOf(tcm, engine))) {
+            val (text, raw) = StatusPids.bitmapDisplay(0x20, order)!!
+            assertTrue(text, text.startsWith("מנוע: 21 23 2E 30 31 33 34 3C 40"))
+            assertTrue(text, text.contains("גיר: 30 31 40"))
+            assertEquals(engine, raw)
+        }
+        // 0100 real replies 2026-12-29: engine B63EA813, TCM 80000001.
+        val (text, _) = StatusPids.bitmapDisplay(0x00, listOf(
+            listOf(0x80,0,0,0x01), listOf(0xB6,0x3E,0xA8,0x13)))!!
+        assertTrue(text, text.contains("01 03 04 06 07 0B 0C 0D 0E 0F 11 13 15 1C 1F 20"))
+        assertTrue(text, text.contains("גיר: 01 20"))
+    }
 }
