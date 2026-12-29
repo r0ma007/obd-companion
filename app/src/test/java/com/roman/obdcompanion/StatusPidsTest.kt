@@ -159,6 +159,13 @@ class StatusPidsTest {
             listOf(0xB4,0x80,0,0,0x11,0,0,0)))
         assertEquals(3.5, StatusPids.evaporatorC(
             listOf(0x7E,0x10,0x06,0x68,0xFF,0x7D,0x6D,0x57))!!, 0.01)
+        // v1.11.7: 0 in P/R/N shown honestly as P/N (no selector
+        // byte identified yet), 1-7 as digits, unknown as dash.
+        assertEquals("P/N", StatusPids.gearLabel(0))
+        assertEquals("1", StatusPids.gearLabel(1))
+        assertEquals("7", StatusPids.gearLabel(7))
+        assertEquals("—", StatusPids.gearLabel(null))
+        assertEquals("—", StatusPids.gearLabel(8))
         assertEquals(0, StatusPids.clutchHeat(128.0))
         assertEquals(1, StatusPids.clutchHeat(140.0))
         assertEquals(2, StatusPids.clutchHeat(180.0))

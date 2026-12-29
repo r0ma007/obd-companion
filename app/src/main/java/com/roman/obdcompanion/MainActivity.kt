@@ -675,7 +675,7 @@ class MainActivity : AppCompatActivity() {
         dashTileRow(engine, listOf(
             "throttle" to "מצערת", "load" to "עומס מנוע", "boost" to "גדישה"))
         dashTileRow(engine, listOf(
-            "map" to "MAP", "baro" to "ברומטרי", "fuelRate" to "קצב דלק"))
+            "map" to "לחץ סעפת", "baro" to "ברומטרי", "fuelRate" to "קצב דלק"))
 
         // Promoted verified (v1.11.6): gear/clutch/brake/evaporator.
         val gear = dashCard(root, "גיר ומזגן")
@@ -819,8 +819,8 @@ class MainActivity : AppCompatActivity() {
         rangeKm?.let { lines += "טווח משוער: כ־${f(it, 0)} ק״מ" }
         s.voltage?.let { lines += "מתח: ${f(it, 1)}V" }
         s.coolantC?.let { lines += "נוזל קירור: ${f(it, 0)}°C" }
-        s.gearCurrent?.let { lines += "הילוך: $it" +
-            (s.gearTarget?.let { t -> " → $t" } ?: "") }
+        s.gearCurrent?.let { lines += "הילוך: ${StatusPids.gearLabel(it)}" +
+            (s.gearTarget?.let { t -> " → ${StatusPids.gearLabel(t)}" } ?: "") }
         if (s.clutch1C != null && s.clutch2C != null) lines +=
             "מצמדים: ${f(s.clutch1C, 0)}/${f(s.clutch2C, 0)}°C" +
             if (StatusPids.clutchHeat(maxOf(s.clutch1C!!, s.clutch2C!!)) > 0)
@@ -1008,8 +1008,8 @@ class MainActivity : AppCompatActivity() {
         val clutch2 = v(s.clutch2C, "clutch2")
         val brake = s.brakePressed ?: saved["brake"]?.let { it > 0.5 }
         val evaporator = v(s.evaporatorC, "evaporator")
-        tile("gear", gear?.toString() ?: "—")
-        tile("gearTarget", gearTarget?.toString() ?: "—")
+        tile("gear", StatusPids.gearLabel(gear))
+        tile("gearTarget", StatusPids.gearLabel(gearTarget))
         tile("brake", brake?.let { if (it) "לחוץ" else "משוחרר" } ?: "—")
         tile("clutch1", clutch1?.let { UiLogic.numUnit("${fmt(it, 0)}°C") } ?: "—")
         tile("clutch2", clutch2?.let { UiLogic.numUnit("${fmt(it, 0)}°C") } ?: "—")

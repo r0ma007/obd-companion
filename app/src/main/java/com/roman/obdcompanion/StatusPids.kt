@@ -61,6 +61,18 @@ object StatusPids {
         return GearClutch(cur, tgt, c1, c2)
     }
 
+    /** Gear display (v1.11.7): bytes 23/24 give 1-7 in D and 0
+     *  in P (Roman screenshot 2026-12-29 16:18); R/N also show 0,
+     *  and no P/R/N raw sample exists yet to identify a selector
+     *  byte, so 0 is shown honestly as P/N, never invented as P.
+     *  A/B P->R->N->D snapshot will identify the selector byte. */
+    fun gearLabel(g: Int?): String = when {
+        g == null -> "—"
+        g == 0 -> "P/N"
+        g in 1..7 -> g.toString()
+        else -> "—"
+    }
+
     /** Brake switch 770 22BC06 byte4: 0x2D pressed (standstill,
      *  every sample), 0x00 released (driving). Other = unknown. */
     fun brakePressed(p: List<Int>): Boolean? = when {
@@ -225,8 +237,8 @@ object StatusPids {
         StatusCandidate("גיר", "TCM 21A4 DCT גולמי", "7E1", "21A4",
             "NRC 7F2111 serviceNotSupported ב־29.12 — 21xx סגור") { p -> bits(p) },
         StatusCandidate("גיר", "TCM 01A4 מצמדים/הילוך?", "7E1", "2201A4",
-            "מאומת 29.12 בשתי נסיעות; הילוך בייט23/24, מצמד 92-128°C בעצור־סע; מוצג גם בדשבורד") { p ->
-            gearClutch(p)?.let { "הילוך ${it.current}→${it.target} · מצמד %.0f/%.0f°C".format(it.clutch1C, it.clutch2C) } ?: bits(p) },
+            "מאומת 29.12 בשתי נסיעות; הילוך בייט23/24, מצמד 92-140°C; 0 ב־P/R/N, בייט בורר טרם זוהה — A/B P→R→N→D; מוצג גם בדשבורד") { p ->
+            gearClutch(p)?.let { "הילוך ${gearLabel(it.current)}→${gearLabel(it.target)} · מצמד %.0f/%.0f°C".format(it.clutch1C, it.clutch2C) } ?: bits(p) },
         StatusCandidate("גיר", "TCM 01A5 גולמי (לא הילוך)", "7E1", "2201A5",
             "עונה 29.12; בייט4/5 לא הילוך (18/63 בעמידה), כנראה מהירויות/מומנט") { p -> bits(p) },
         StatusCandidate("גוף", "BC07 תא מטען/מפשיר?", "770", "22BC07",
