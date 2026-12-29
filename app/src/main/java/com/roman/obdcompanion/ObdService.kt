@@ -763,12 +763,12 @@ class ObdService : Service() {
                 }
             }
             // Experimental candidates only while their collapsed
-            // section is expanded (v1.10.1): six per poll cycle
+            // section is expanded (v1.10.1): eight per poll cycle
             // (~0.7 s), so one full round of all candidates
             // finishes in seconds, not over a minute.
             if (LiveState.experimentalVisible && !demoMode &&
                 !explorerHeld()) try {
-                pollStatusCandidates(elm, 6)
+                pollStatusCandidates(elm, 8)
             } catch (e: Exception) {
                 LiveState.addLog("status candidate poll failed: ${e.javaClass.simpleName}")
             }

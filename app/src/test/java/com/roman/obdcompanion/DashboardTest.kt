@@ -93,7 +93,7 @@ class DashboardTest {
     @Test fun candidatesHaveHistoryAndRecheckSet() {
         // v1.11.0: all past candidates kept with history labels,
         // plus cluster siblings, BCM neighbours, unused standard PIDs.
-        assertTrue(StatusPids.experimental.size in 30..40)
+        assertTrue(StatusPids.experimental.size in 60..75)
         for (c in StatusPids.experimental) {
             assertTrue(c.label, c.history.isNotBlank())
             assertTrue(c.label, c.command.take(2) in listOf("01", "21", "22"))

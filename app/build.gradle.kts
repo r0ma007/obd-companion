@@ -13,7 +13,7 @@ android {
     defaultConfig {
         applicationId = "com.roman.obdcompanion"
         minSdk = 26; targetSdk = 36
-        versionCode = 30; versionName = "1.11.3"
+        versionCode = 31; versionName = "1.11.4"
     }
     signingConfigs {
         if (hasStableSigning) create("stable") {

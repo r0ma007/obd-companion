@@ -36,7 +36,7 @@ class StatusPidsTest {
     }
 
     @Test fun experimentalAreReadOnlyAndBounded() {
-        assertTrue(StatusPids.experimental.size in 30..40)
+        assertTrue(StatusPids.experimental.size in 60..75)
         for (c in StatusPids.experimental) {
             val service = c.command.take(2)
             assertTrue(c.label, service in listOf("01", "21", "22"))
