@@ -176,4 +176,46 @@ class ScreenRenderTest {
         val c = Robolectric.buildActivity(ExplorerActivity::class.java).setup()
         render(c.get(), "explorer-step1")
     }
+
+    @Test fun experimentalListGrouped() {
+        val app = org.robolectric.RuntimeEnvironment.getApplication()
+        app.getSharedPreferences("profile", android.content.Context.MODE_PRIVATE)
+            .edit().putBoolean("autoStartOnBt", false).commit()
+        // Realistic mix: decoded, raw-only, no-response.
+        LiveState.statusValues = StatusPids.experimental.associate { c ->
+            c.label to when {
+                c.command in listOf("2201A0", "2101", "22BC10") -> "אין תשובה"
+                c.command == "2201A4" -> "הילוך 1→1 · מצמד 128/114°C · FF FF"
+                c.command == "22BC06" -> "בלם לחוץ · B4 80 00 00 2D"
+                else -> "ערך לדוגמה · 01 23 45 67 89 AB CD EF"
+            }
+        }
+        LiveState.connected = true
+        try {
+            val c = Robolectric.buildActivity(MainActivity::class.java).setup()
+            val a = c.get()
+            fun find(v: android.view.View, pred: (String) -> Boolean):
+                android.view.View? {
+                if (v is android.widget.TextView && pred(v.text.toString()))
+                    return v
+                if (v is android.view.ViewGroup) for (i in 0 until v.childCount)
+                    find(v.getChildAt(i), pred)?.let { return it }
+                return null
+            }
+            find(a.window.decorView) { it == "סטטוס" }!!.performClick()
+            find(a.window.decorView) { it.startsWith("ניסיוני") }!!
+                .performClick()
+            org.robolectric.Shadows.shadowOf(
+                android.os.Looper.getMainLooper()).idle()
+            render(a, "experimental-collapsed")
+            find(a.window.decorView) { it.startsWith("גיר ·") }!!
+                .performClick()
+            org.robolectric.Shadows.shadowOf(
+                android.os.Looper.getMainLooper()).idle()
+            render(a, "experimental-gear-open")
+        } finally {
+            LiveState.statusValues = emptyMap()
+            LiveState.connected = false
+        }
+    }
 }

@@ -78,7 +78,15 @@ class MainActivity : AppCompatActivity() {
     private lateinit var carStatusView: CarStatusView
     private lateinit var statusStateView: TextView
     private lateinit var tpmsRawView: TextView
-    private lateinit var statusCandView: TextView
+    private lateinit var candListBox: LinearLayout
+    private val candRowViews = mutableMapOf<String,
+        Triple<TextView, TextView, TextView>>() // dot, value, detail
+    private val candGroupHeaders = mutableMapOf<String, TextView>()
+    private val candGroupBoxes = mutableMapOf<String, LinearLayout>()
+    private val expandedCandGroups = mutableSetOf<String>()
+    private val expandedCandRows = mutableSetOf<String>()
+    private var candStructureSig = ""
+    private val BOTTOM_GROUP = "נפסל / אין תשובה" 
     private lateinit var experimentalBox: LinearLayout
     private lateinit var experimentalBtn: Button
     // Dashboard (v1.11.0)
@@ -592,10 +600,13 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(14), dp(12), dp(14), dp(12)); elevation = dp(2).toFloat()
             layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) }
         }
-        candCard.addView(tv("מועמדים לא מאומתים — ערך גולמי + עונה/לא עונה. " +
-            "הדגימה רצה רק כשהחלק הזה פתוח.", 13f, textSub, bold = true))
-        statusCandView = tv("—", 14f, textMain)
-        candCard.addView(statusCandView)
+        candCard.addView(tv("מועמדים לא מאומתים. הקש קבוצה לפתיחה, " +
+            "הקש שורה לפרטים. הדגימה רצה רק כשהחלק הזה פתוח.",
+            13f, textSub, bold = true))
+        candListBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        candCard.addView(candListBox)
         candCard.addView(tv("תשובה גולמית TPMS ‏7A0 22C00B:", 13f, textSub, bold = true).apply {
             setPadding(0, dp(10), 0, 0)
         })
@@ -937,12 +948,11 @@ class MainActivity : AppCompatActivity() {
             else -> "לא מחובר לרכב. התחל מעקב בלשונית רכב."
         }
         tpmsRawView.text = s.tpmsRawHex.ifEmpty { "—" }
-        if (::statusCandView.isInitialized &&
+        if (::candListBox.isInitialized &&
             experimentalBox.visibility == View.VISIBLE) {
             val expValues = currentExpValues()
-            statusCandView.text = if (expValues.isEmpty())
-                "לא מחובר לרכב ואין ערכים שמורים."
-            else experimentalSpans(expValues)
+            updateCandDiffs(expValues)
+            refreshCandList(expValues)
             prevExpValues = expValues
             val candAtMs = maxOf(s.statusValuesAtMs,
                 profile.lastExperimentalAtMs)
@@ -1058,60 +1068,128 @@ class MainActivity : AppCompatActivity() {
         batteryDashText.alpha = if (live) 1f else 0.65f
     }
 
-    /**
-     * Experimental list with changed bytes highlighted (v1.11.0):
-     * when a candidate's raw payload changes, the moved bytes get
-     * a background color, rotating each change, until the next one.
-     */
-    private fun experimentalSpans(values: Map<String, String>): CharSequence {
-        val sb = android.text.SpannableStringBuilder()
-        for ((g, cs) in StatusPids.experimental.groupBy { it.group }) {
-            sb.append("— $g —\n")
-            for (c in cs) {
-                val v = values[c.label]
-                val prev = prevExpValues[c.label]
-                if (v != null && prev != null && v != prev &&
-                    !v.startsWith("אין תשובה") && !prev.startsWith("אין תשובה")) {
-                    val idx = StatusPids.changedByteIndices(
-                        StatusPids.rawBytesOf(prev), StatusPids.rawBytesOf(v))
-                    if (idx.isNotEmpty()) {
-                        expDiff[c.label] = idx to (expNextSlot++ % highlightPalette.size)
-                    }
-                }
-                val mark = when {
-                    v == null -> "…"
-                    v.startsWith("אין תשובה") -> "✗"
-                    else -> "✓"
-                }
-                val lineStart = sb.length
-                sb.append("$mark ${c.label} (${c.header} ${c.command}) " +
-                    "[${c.history}]: ${v ?: "ממתין…"}\n")
-                val diff = expDiff[c.label]
-                val hex = StatusPids.rawHexOf(v)
-                if (diff != null && hex != null && v != null) {
-                    val hexStart = lineStart +
-                        sb.substring(lineStart).indexOf(hex)
-                    if (hexStart >= lineStart) {
-                        for (i in diff.first) {
-                            val bStart = hexStart + i * 3
-                            if (bStart + 2 <= hexStart + hex.length) {
-                                sb.setSpan(
-                                    android.text.style.BackgroundColorSpan(
-                                        highlightPalette[diff.second]),
-                                    bStart, bStart + 2,
-                                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                                sb.setSpan(
-                                    android.text.style.ForegroundColorSpan(
-                                        Color.WHITE),
-                                    bStart, bStart + 2,
-                                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                            }
-                        }
-                    }
-                }
+    /** Track changed raw bytes per candidate (highlight in detail). */
+    private fun updateCandDiffs(values: Map<String, String>) {
+        for (c in StatusPids.experimental) {
+            val v = values[c.label]; val prev = prevExpValues[c.label]
+            if (v != null && prev != null && v != prev &&
+                !v.startsWith("אין תשובה") && !prev.startsWith("אין תשובה")) {
+                val idx = StatusPids.changedByteIndices(
+                    StatusPids.rawBytesOf(prev), StatusPids.rawBytesOf(v))
+                if (idx.isNotEmpty())
+                    expDiff[c.label] = idx to (expNextSlot++ % highlightPalette.size)
             }
         }
-        return sb
+    }
+
+    /**
+     * Experimental candidates as compact grouped rows (v1.11.6
+     * redesign, Roman: wall of text was unreadable): group headers
+     * collapsed by default with answered counts, one row per
+     * candidate (status dot + name + decoded value), tap a row for
+     * history + raw hex. Disproven/no-response sit in one collapsed
+     * bottom section. Share snapshot keeps full detail.
+     */
+    private fun refreshCandList(values: Map<String, String>) {
+        val bottom = StatusPids.experimental.filter {
+            StatusPids.isBottomCandidate(it, values[it.label]) }
+        val sig = bottom.joinToString(",") { it.label }
+        if (sig != candStructureSig) {
+            candStructureSig = sig
+            buildCandList(bottom.map { it.label }.toSet())
+        }
+        // Update in place: values, dots, details, header counts.
+        for (c in StatusPids.experimental) {
+            val (dot, value, detail) = candRowViews[c.label] ?: continue
+            val v = values[c.label]
+            dot.setTextColor(when {
+                v == null -> Color.parseColor("#9E9E9E")
+                v.startsWith("אין תשובה") -> Color.parseColor("#C62828")
+                else -> Color.parseColor("#2E7D32")
+            })
+            value.text = StatusPids.compactValue(v)
+            if (c.label in expandedCandRows) {
+                val diff = expDiff[c.label]
+                detail.text = "${c.header} ${c.command}\n${c.history}\n" +
+                    (v ?: "ממתין לסריקה") +
+                    if (diff != null) "\nבייטים שזזו: " +
+                        diff.first.joinToString(", ") else ""
+            }
+        }
+        for ((group, header) in candGroupHeaders) {
+            val members = StatusPids.experimental.filter {
+                (if (StatusPids.isBottomCandidate(it, values[it.label]))
+                    BOTTOM_GROUP else it.group) == group }
+            val answered = members.count {
+                val v = values[it.label]
+                v != null && !v.startsWith("אין תשובה") }
+            val arrow = if (group in expandedCandGroups) "▴" else "▾"
+            header.text = "$group · $answered/${members.size} עונים $arrow"
+        }
+    }
+
+    private fun buildCandList(bottomLabels: Set<String>) {
+        candListBox.removeAllViews()
+        candRowViews.clear(); candGroupHeaders.clear(); candGroupBoxes.clear()
+        val groups = StatusPids.experimental
+            .filter { it.label !in bottomLabels }
+            .groupBy { it.group }.toMutableMap()
+        val bottom = StatusPids.experimental.filter { it.label in bottomLabels }
+        if (bottom.isNotEmpty()) groups[BOTTOM_GROUP] = bottom
+        for ((group, members) in groups) {
+            val header = tv(group, 15f, textMain, bold = true).apply {
+                setPadding(0, dp(12), 0, dp(4))
+                setOnClickListener {
+                    if (!expandedCandGroups.remove(group))
+                        expandedCandGroups.add(group)
+                    candGroupBoxes[group]?.visibility =
+                        if (group in expandedCandGroups) View.VISIBLE else View.GONE
+                    refreshCandList(currentExpValues())
+                }
+            }
+            candGroupHeaders[group] = header
+            candListBox.addView(header)
+            val box = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                visibility = if (group in expandedCandGroups)
+                    View.VISIBLE else View.GONE
+            }
+            candGroupBoxes[group] = box
+            for (c in members) {
+                val dot = tv("●", 13f, textSub)
+                val name = tv(c.label, 14f, textMain).apply {
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                        .apply { marginStart = dp(6) }
+                }
+                val value = tv("—", 14f, textSub, bold = true).apply {
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                }
+                val detail = tv("", 12.5f, textSub).apply {
+                    setPadding(dp(18), dp(2), 0, dp(8))
+                    visibility = if (c.label in expandedCandRows)
+                        View.VISIBLE else View.GONE
+                }
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = android.view.Gravity.CENTER_VERTICAL
+                    setPadding(0, dp(5), 0, dp(5))
+                    addView(dot); addView(name); addView(value)
+                    setOnClickListener {
+                        if (!expandedCandRows.remove(c.label))
+                            expandedCandRows.add(c.label)
+                        detail.visibility = if (c.label in expandedCandRows)
+                            View.VISIBLE else View.GONE
+                        refreshCandList(currentExpValues())
+                    }
+                }
+                candRowViews[c.label] = Triple(dot, value, detail)
+                box.addView(row); box.addView(detail)
+            }
+            candListBox.addView(box)
+        }
     }
 
     private fun fmt(v: Double?, digits: Int = 0, suffix: String = ""): String =

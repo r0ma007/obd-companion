@@ -337,6 +337,24 @@ object StatusPids {
     fun changedByteIndices(a: List<Int>, b: List<Int>): List<Int> =
         (0 until maxOf(a.size, b.size)).filter { a.getOrNull(it) != b.getOrNull(it) }
 
+    /** Bottom section of the candidate list (v1.11.6 redesign):
+     *  disproven or no-response candidates, collapsed by default.
+     *  Share snapshot still lists everything in full. */
+    fun isBottomCandidate(c: StatusCandidate, v: String?): Boolean =
+        (v != null && v.startsWith("אין תשובה")) ||
+            listOf("נפסל", "אין תשובה", "NO DATA", "סגור")
+                .any { c.history.contains(it) }
+
+    /** One-line row value: decoded part only, raw hex truncated.
+     *  Full value/history live behind a tap on the row. */
+    fun compactValue(v: String?): String = when {
+        v == null -> "ממתין…"
+        v.startsWith("אין תשובה") -> "אין תשובה"
+        v.contains(" · ") -> v.substringBefore(" · ")
+        v.length > 20 -> v.take(17) + "…"
+        else -> v
+    }
+
     data class AbDiff(val label: String, val header: String,
                       val command: String, val changes: List<String>)
 

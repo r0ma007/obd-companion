@@ -192,4 +192,18 @@ class StatusPidsTest {
         assertTrue(stale, stale.contains("עודכנו לפני 9 דק׳ — לא סריקה טרייה"))
         assertTrue(stale, stale.contains("\"stale\": true"))
     }
+
+    @Test fun compactValueAndBottomSection() {
+        assertEquals("הילוך 1→1", StatusPids.compactValue(
+            "הילוך 1→1 · FF FF FF C0"))
+        assertEquals("אין תשובה", StatusPids.compactValue("אין תשובה"))
+        assertEquals("ממתין…", StatusPids.compactValue(null))
+        assertTrue(StatusPids.compactValue(
+            "FF FF FF C0 0E 74 01 33 00").endsWith("…"))
+        val doors = StatusPids.experimental.first { it.command == "22BC03" }
+        assertTrue(StatusPids.isBottomCandidate(doors, "00 00"))
+        val gear = StatusPids.experimental.first { it.command == "2201A4" }
+        assertTrue(!StatusPids.isBottomCandidate(gear, "הילוך 1→1"))
+        assertTrue(StatusPids.isBottomCandidate(gear, "אין תשובה"))
+    }
 }
