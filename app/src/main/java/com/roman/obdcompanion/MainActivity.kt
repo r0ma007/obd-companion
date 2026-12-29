@@ -154,6 +154,13 @@ class MainActivity : AppCompatActivity() {
         handler.removeCallbacks(refreshLoop); handler.post(refreshLoop)
         if (parkingTabSelected) parkingTab.onShow()
         LiveState.statusTabVisible = statusTabSelected
+        // Restore candidate polling if the section is still expanded
+        // (v1.11.6 fix): onPause clears the flag, and without this a
+        // return from e.g. WhatsApp left experimental values frozen
+        // while verified values kept updating (08:08 vs 08:17).
+        LiveState.experimentalVisible = statusTabSelected &&
+            ::experimentalBox.isInitialized &&
+            experimentalBox.visibility == View.VISIBLE
     }
     override fun onPause() {
         handler.removeCallbacks(refreshLoop)
@@ -810,10 +817,15 @@ class MainActivity : AppCompatActivity() {
         s.brakePressed?.let { lines += "בלם: ${if (it) "לחוץ" else "משוחרר"}" }
         s.evaporatorC?.let { lines += "מאייד מזגן: ${f(it, 1)}°C" }
         val tpmsRaw = s.tpmsRawHex.ifEmpty { profile.lastTpmsRaw }
+        val candAtMs = maxOf(s.statusValuesAtMs,
+            profile.lastExperimentalAtMs)
+        val candAgeSec = if (candAtMs > 0)
+            (System.currentTimeMillis() - candAtMs) / 1000 else -1L
         return StatusPids.snapshotText(version, at,
             s.connected && !s.demo, s.demo, values, tpmsRaw,
             verified, lines,
-            rawLog = RawObdLog.text(System.currentTimeMillis()))
+            rawLog = RawObdLog.text(System.currentTimeMillis()),
+            candidatesAgeSec = candAgeSec)
     }
 
     private fun shareStatusSnapshot() {
@@ -932,6 +944,11 @@ class MainActivity : AppCompatActivity() {
                 "לא מחובר לרכב ואין ערכים שמורים."
             else experimentalSpans(expValues)
             prevExpValues = expValues
+            val candAtMs = maxOf(s.statusValuesAtMs,
+                profile.lastExperimentalAtMs)
+            experimentalBtn.text = "ניסיוני — מועמדים לבדיקה ▴" +
+                if (candAtMs > 0) " · " +
+                    UiLogic.updatedText(candAtMs, now) else ""
         }
     }
 

@@ -46,6 +46,9 @@ object LiveState {
     @Volatile var tpmsState = ""
     /** Experimental candidates: label -> "value · hex" or "אין תשובה". */
     @Volatile var statusValues: Map<String, String> = emptyMap()
+    /** When candidates were last polled (v1.11.6): frozen values
+     *  must be visibly old, never passed off as a fresh scan. */
+    @Volatile var statusValuesAtMs = 0L
     /** Verified status values on the car illustration (v1.10.0). */
     @Volatile var oilTempC: Double? = null
     /** Promoted verified (v1.11.6): gear/clutch 7E1 2201A4,

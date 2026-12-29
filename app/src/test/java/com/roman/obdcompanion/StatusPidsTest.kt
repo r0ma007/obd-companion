@@ -179,4 +179,17 @@ class StatusPidsTest {
         assertTrue(text, text.contains("01 03 04 06 07 0B 0C 0D 0E 0F 11 13 15 1C 1F 20"))
         assertTrue(text, text.contains("גיר: 01 20"))
     }
+
+    @Test fun snapshotShowsCandidateAgeAndStale() {
+        val fresh = StatusPids.snapshotText("1.11.6", "2026-12-29T08:17:00",
+            true, false, emptyMap(), "", candidatesAgeSec = 12)
+        assertTrue(fresh, fresh.contains("עודכנו לפני 12 שנ׳"))
+        assertTrue(fresh, fresh.contains("\"age_sec\": 12"))
+        assertTrue(fresh, fresh.contains("\"stale\": false"))
+        // 08:08 values shared again at 08:17 must read as old.
+        val stale = StatusPids.snapshotText("1.11.6", "2026-12-29T08:17:00",
+            true, false, emptyMap(), "", candidatesAgeSec = 540)
+        assertTrue(stale, stale.contains("עודכנו לפני 9 דק׳ — לא סריקה טרייה"))
+        assertTrue(stale, stale.contains("\"stale\": true"))
+    }
 }

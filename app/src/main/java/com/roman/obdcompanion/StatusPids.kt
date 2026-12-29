@@ -373,7 +373,8 @@ object StatusPids {
     fun snapshot(version: String, atIso: String, connected: Boolean,
                  demo: Boolean, values: Map<String, String>,
                  tpmsRaw: String,
-                 verified: Map<String, String?> = emptyMap()): String {
+                 verified: Map<String, String?> = emptyMap(),
+                 candidatesAgeSec: Long = -1): String {
         val items = experimental.joinToString(",\n") { c ->
             val v = values[c.label]
             val state = when {
@@ -400,7 +401,9 @@ object StatusPids {
             "\"connected\": $connected, \"demo\": $demo,\n" +
             "\"scan\": {\"candidates\": ${experimental.size}, " +
             "\"answered\": $answered, \"pending\": $pending, " +
-            "\"complete\": ${pending == 0}},\n" +
+            "\"complete\": ${pending == 0}, " +
+            "\"age_sec\": ${if (candidatesAgeSec >= 0) candidatesAgeSec else "null"}, " +
+            "\"stale\": ${candidatesAgeSec > 60}},\n" +
             "\"tpms_7A0_22C00B_raw\": ${jsonStr(tpmsRaw)},\n" +
             "\"verified\": {$ver},\n" +
             "\"experimental\": [\n$items\n]}\n"
@@ -413,7 +416,8 @@ object StatusPids {
                      tpmsRaw: String,
                      verified: Map<String, String?> = emptyMap(),
                      verifiedLines: List<String> = emptyList(),
-                     rawLog: String = ""): String {
+                     rawLog: String = "",
+                     candidatesAgeSec: Long = -1): String {
         val pending = experimental.count { values[it.label] == null }
         val sb = StringBuilder()
         sb.appendLine("תמונת מצב OBD — גרסה $version · $atIso")
@@ -429,7 +433,12 @@ object StatusPids {
         if (tpmsRaw.isNotEmpty())
             sb.appendLine("TPMS גולמי 7A0 22C00B: $tpmsRaw")
         sb.appendLine("— ניסיוני (${experimental.size} מועמדים" +
-            (if (pending > 0) ", $pending ממתינים לסריקה" else ", סריקה מלאה") + ") —")
+            (if (pending > 0) ", $pending ממתינים לסריקה" else ", סריקה מלאה") +
+            when {
+                candidatesAgeSec < 0 -> ", טרם נסרקו"
+                candidatesAgeSec <= 60 -> ", עודכנו לפני $candidatesAgeSec שנ׳"
+                else -> ", עודכנו לפני ${candidatesAgeSec / 60} דק׳ — לא סריקה טרייה"
+            } + ") —")
         for ((g, cs) in experimental.groupBy { it.group }) {
             sb.appendLine("[$g]")
             for (c in cs) {
@@ -445,7 +454,7 @@ object StatusPids {
         sb.appendLine()
         sb.appendLine("JSON:")
         sb.append(snapshot(version, atIso, connected, demo, values,
-            tpmsRaw, verified))
+            tpmsRaw, verified, candidatesAgeSec))
         // Raw request/response log, last ~5 minutes (v1.11.0):
         // analyzable plain text instead of screenshots.
         if (rawLog.isNotBlank()) {

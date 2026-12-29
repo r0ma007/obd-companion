@@ -1069,6 +1069,7 @@ class ObdService : Service() {
             } catch (_: Exception) {}
         }
         LiveState.statusValues = values
+        LiveState.statusValuesAtMs = System.currentTimeMillis()
         // Persist last raw values so experimental also shows last-known
         // and share is never empty before a scan (v1.10.1).
         profile.lastExperimental = values.entries.joinToString("\n") {
